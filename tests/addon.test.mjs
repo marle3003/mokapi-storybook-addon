@@ -3510,6 +3510,37 @@ test('two sockets on one URL are matched to the connections in the order they we
   assert.deepEqual(messages.map(({ data }) => data), ['first', 'second again']);
 });
 
+test('a socket that was never reported is forgotten when a socket of the next render is created', (t) => {
+  const { messages, renderIs } = recordedSockets(t, 'render 1');
+  const stale = new WebSocket('ws://localhost:6006/ws-test/k');
+  renderIs('render 2');
+  const socket = new WebSocket('ws://localhost:6006/ws-test/k');
+  socketConnected('ws://localhost:6006/ws-test/k');
+  stale.send('stale');
+  socket.send('new');
+  assert.deepEqual(messages.map(({ render, data }) => [render, data]), [['render 2', 'new']]);
+});
+
+test('the connection of a socket that is not recorded does not mark a never reported socket of an earlier render', (t) => {
+  const { messages, renderIs } = recordedSockets(t, 'render 1');
+  const stale = new WebSocket('ws://localhost:6006/ws-test/l');
+  renderIs(undefined);
+  new WebSocket('ws://localhost:6006/ws-test/l');
+  socketConnected('ws://localhost:6006/ws-test/l');
+  stale.send('stale');
+  assert.deepEqual(messages, []);
+});
+
+test('within one render a never reported socket still takes the connection of a later socket on the same URL (known gap)', (t) => {
+  const { messages } = recordedSockets(t);
+  const neverReported = new WebSocket('ws://localhost:6006/ws-test/m');
+  const later = new WebSocket('ws://localhost:6006/ws-test/m');
+  socketConnected('ws://localhost:6006/ws-test/m');
+  later.send('later');
+  neverReported.send('never reported');
+  assert.deepEqual(messages.map(({ data }) => data), ['never reported']);
+});
+
 test('a socket belongs to the render that created it, also when another render is current later', (t) => {
   const { messages, renderIs } = recordedSockets(t, 'render 1');
   const socket = new WebSocket('ws://localhost:6006/ws-test/f');
@@ -3723,6 +3754,24 @@ test('a socket belongs to the render that created it', async (t) => {
   socket.send('hi');
   await settled();
   assert.deepEqual(messageResults(panel).map(({ renderId }) => renderId), [firstRender]);
+});
+
+test('a socket that MSW never reported does not take the connection of a later socket on the same URL', async (t) => {
+  installFakeWebSocket(t);
+  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json(messageAnswers.valid));
+  const panel = recorder();
+  const worker = fakeWorker();
+  validationHook(storyContext(worker), hookOptions(panel));
+  const stale = new WebSocket(chatUrl('stale'));
+  validationHook(storyContext(worker), hookOptions(panel));
+  const secondRender = panel.actions.at(-1).renderId;
+  const socket = openSocket(t, worker, 'stale');
+  stale.send('from the stale socket');
+  socket.send('from the new socket');
+  await settled();
+  const sent = fetch.mock.calls.map(({ arguments: [, init] }) => JSON.parse(init.body).data);
+  assert.deepEqual(sent, ['from the new socket']);
+  assert.deepEqual(messageResults(panel).map(({ renderId }) => renderId), [secondRender]);
 });
 
 test('nothing is recorded while validation is off, for a disabled story and without a worker', async (t) => {

@@ -12,12 +12,14 @@ export interface SocketMessage<Render> {
 // A socket the component created while a render recorded. It only counts once MSW reported it with its
 // `connection` event: any other socket (e.g. of the preview itself) is none of the addon's business.
 interface TrackedSocket {
+  render: unknown;
   href: string;
   connected: boolean;
 }
 
-// MSW's `connection` event carries the URL but not the socket, so the sockets wait here until it arrives.
-const unreported: TrackedSocket[] = [];
+// MSW's `connection` event carries the URL but not the socket, so the sockets wait here until it arrives. MSW reports
+// a socket right after its construction, so one that is still waiting when the next render starts never will be.
+let unreported: TrackedSocket[] = [];
 // Set by recordWebSockets, which runs before the wrapper can construct a socket.
 let renderOf: () => unknown;
 let deliver: (message: SocketMessage<unknown>) => void;
@@ -27,7 +29,8 @@ const WRAPPED = Symbol('mokapi.websocket');
 function track(socket: WebSocket): void {
   const render = renderOf();
   if (render === undefined) return;
-  const tracked: TrackedSocket = { href: new URL(socket.url).href, connected: false };
+  const tracked: TrackedSocket = { render, href: new URL(socket.url).href, connected: false };
+  unreported = unreported.filter((waiting) => waiting.render === render);
   unreported.push(tracked);
   const record = (direction: MessageEntryDirection, data: unknown) => {
     if (!tracked.connected) return;
@@ -71,9 +74,10 @@ export function recordWebSockets<Render>(currentRender: () => Render | undefined
   globalThis.WebSocket = wrap(webSocket);
 }
 
-/** MSW reported a connection to this URL: the oldest socket waiting for it is the one. */
+/** MSW reported a connection to this URL: the oldest socket of the current render waiting for it is the one. */
 export function socketConnected(url: string | URL): void {
   const href = new URL(url).href;
-  const index = unreported.findIndex((socket) => socket.href === href);
+  // Without a waiting socket renderOf is not called: a connection can be reported before anything records.
+  const index = unreported.findIndex((socket) => socket.href === href && socket.render === renderOf());
   if (index >= 0) unreported.splice(index, 1)[0].connected = true;
 }
