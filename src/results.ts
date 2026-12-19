@@ -1,6 +1,6 @@
 import { isSkippedReport } from './report.js';
 import type { TestMode } from './types.js';
-import type { Operation, ValidationError } from './validation.js';
+import type { ChannelOperation, Operation, ValidationError } from './validation.js';
 
 // The preview sends the story's validation results to the manager panel on this channel event.
 export const PANEL_EVENT = 'mokapi/validation';
@@ -12,26 +12,47 @@ export interface MessageDetails {
   truncated: boolean;
 }
 
-export interface Entry {
-  /** Order in which the request was captured, because results arrive in the order Mokapi answers. */
+/** The direction of a WebSocket message seen from the component. */
+export type MessageEntryDirection = 'client-to-server' | 'server-to-client';
+
+interface EntryBase {
+  /** Order in which the request or message was captured, because results arrive in the order Mokapi answers. */
   sequence: number;
   time: number;
-  method: string;
+  /** The path with query: of the request, or of the WebSocket the message went over. */
   url: string;
-  statusCode: number;
   status: 'valid' | 'invalid' | 'not-in-contract' | 'unreachable';
   errors: ValidationError[];
+  /** Set when Mokapi could not be reached: the URL and a hint to the dashboardUrl option. */
+  message?: string;
+}
+
+/** A mocked response (an entry without `kind` is one). */
+export interface HttpEntry extends EntryBase {
+  kind?: 'http';
+  method: string;
+  statusCode: number;
   /** The contract operation Mokapi matched (valid and invalid entries) and its page in the dashboard. */
   operation?: Operation;
   operationUrl?: string;
   request?: MessageDetails;
   response?: MessageDetails;
-  /** Set when Mokapi could not be reached: the URL and a hint to the dashboardUrl option. */
-  message?: string;
 }
 
+/** A text message of a WebSocket. */
+export interface MessageEntry extends EntryBase {
+  kind: 'message';
+  direction: MessageEntryDirection;
+  /** The channel message Mokapi matched (valid and invalid entries) and its channel page in the dashboard. */
+  operation?: ChannelOperation;
+  operationUrl?: string;
+  payload?: MessageDetails;
+}
+
+export type Entry = HttpEntry | MessageEntry;
+
 export interface Notice {
-  kind: 'unreachable' | 'endpoint-missing' | 'config-error' | 'timeout' | 'handler-timeout' | 'worker-missing' | 'partial-unsupported';
+  kind: 'unreachable' | 'endpoint-missing' | 'config-error' | 'timeout' | 'handler-timeout' | 'worker-missing' | 'partial-unsupported' | 'binary-message';
   message: string;
 }
 

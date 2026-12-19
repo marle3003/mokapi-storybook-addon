@@ -1,0 +1,41 @@
+{
+  "asyncapi": "3.0.0",
+  "info": { "title": "Chat API", "version": "1.0.0" },
+  "servers": { "production": { "host": "localhost:0", "protocol": "ws" } },
+  "channels": {
+    "room": {
+      "address": "/rooms/{room}",
+      "parameters": { "room": {} },
+      "messages": {
+        "welcome": {
+          "contentType": "application/json",
+          "payload": {
+            "type": "object",
+            "required": ["type", "text"],
+            "properties": { "type": { "const": "welcome" }, "text": { "type": "string" } }
+          }
+        },
+        "say": {
+          "contentType": "application/json",
+          "payload": {
+            "type": "object",
+            "required": ["text"],
+            "properties": { "text": { "type": "string" } }
+          }
+        }
+      }
+    }
+  },
+  "operations": {
+    "sendWelcome": {
+      "action": "send",
+      "channel": { "$ref": "#/channels/room" },
+      "messages": [{ "$ref": "#/channels/room/messages/welcome" }]
+    },
+    "receiveSay": {
+      "action": "receive",
+      "channel": { "$ref": "#/channels/room" },
+      "messages": [{ "$ref": "#/channels/room/messages/say" }]
+    }
+  }
+}

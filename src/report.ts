@@ -1,8 +1,8 @@
 import { isPositiveNumber, isTestMode } from './options.js';
 import type { Status, StatusesByStoryIdAndTypeId } from 'storybook/internal/types';
-import type { Entry, Notice, PanelState, Report, ReportStatus } from './results.js';
+import type { Entry, MessageEntry, MessageEntryDirection, Notice, PanelState, Report, ReportStatus } from './results.js';
 import type { TestMode } from './types.js';
-import type { Operation } from './validation.js';
+import type { ChannelOperation, Operation } from './validation.js';
 
 // A request is started by the component after the story rendered and reaches `request:start` only after
 // MSW's service worker answered, so afterEach waits until no request has started for a moment.
@@ -17,6 +17,18 @@ export function operationUrl(dashboardUrl: string, { api, method, path }: Operat
   const segments = path.substring(1).split('/').map(enc).join('/');
   return `${dashboardUrl}/dashboard/http/services/${enc(api)}/${segments}/${method.toLowerCase()}`;
 }
+
+// The page of the channel in Mokapi's dashboard: `channel` is the address of the contract, which the route takes.
+export const channelUrl = (dashboardUrl: string, { api, channel }: Pick<ChannelOperation, 'api' | 'channel'>): string =>
+  `${dashboardUrl}/dashboard/websocket/service/${enc(api)}/channels/${enc(channel)}`;
+
+// The arrow points the way the message travels, from the component's view.
+const DIRECTION_BADGES: Record<MessageEntryDirection, { text: string; label: string; color: BadgeColor }> = {
+  'client-to-server': { text: 'WS \u2191', label: 'WebSocket message from client to server', color: 'positive' },
+  'server-to-client': { text: 'WS \u2193', label: 'WebSocket message from server to client', color: 'secondary' },
+};
+
+export const directionBadge = (direction: MessageEntryDirection) => DIRECTION_BADGES[direction];
 
 export const INVALID_TEST_PARAMETER_MESSAGE = "Mokapi: parameters.mokapi.test must be 'error', 'warning' or 'off'.";
 export const INVALID_TEST_GLOBAL_MESSAGE = "Mokapi: global mokapiTest must be 'error', 'warning' or 'off'.";
@@ -105,17 +117,31 @@ export function reportStatus(state: Results, mode: TestMode): ReportStatus {
   return mode === 'error' ? 'failed' : 'warning';
 }
 
-function describeEntry({ method, url, operation, operationUrl, errors }: Entry): string[] {
-  const matched = operation ? ` -> ${operation.method} ${operation.path} (${operationUrl})` : '';
-  return [`${method} ${url}${matched}`, ...errors.map(({ location, message }) => `  ${location}: ${message}`)];
+function describeMatch(entry: Entry): string {
+  if (!entry.operation) return '';
+  if (entry.kind === 'message') return ` -> channel ${entry.operation.channel}, message ${entry.operation.message} (${entry.operationUrl})`;
+  return ` -> ${entry.operation.method} ${entry.operation.path} (${entry.operationUrl})`;
 }
 
-// The panel, the sidebar status and the error show this headline. It counts the invalid responses; without one the
-// first failing notice speaks for itself. Empty when nothing fails.
+function describeEntry(entry: Entry): string[] {
+  const what = entry.kind === 'message' ? `${directionBadge(entry.direction).text} ${entry.url}` : `${entry.method} ${entry.url}`;
+  return [`${what}${describeMatch(entry)}`, ...entry.errors.map(({ location, message }) => `  ${location}: ${message}`)];
+}
+
+const isMessage = (entry: Entry): entry is MessageEntry => entry.kind === 'message';
+
+// "1 response", "2 messages".
+const countOf = (count: number, noun: string): string => `${count} ${noun}${count === 1 ? '' : 's'}`;
+
+// The panel, the sidebar status and the error show this headline. It counts the invalid responses and messages, naming
+// only the kinds that have some; without any the first failing notice speaks for itself. Empty when nothing fails.
 export function headline(state: Results): string {
   const invalid = invalidEntries(state);
   if (invalid.length === 0) return failingNotices(state)[0]?.message ?? '';
-  return `${invalid.length} ${invalid.length === 1 ? 'response does' : 'responses do'} not match the contract.`;
+  const messages = invalid.filter(isMessage).length;
+  const responses = invalid.length - messages;
+  const counts = [responses > 0 && countOf(responses, 'response'), messages > 0 && countOf(messages, 'message')].filter(Boolean);
+  return `${counts.join(' and ')} ${invalid.length === 1 ? 'does' : 'do'} not match the contract.`;
 }
 
 // A failed test names Mokapi with this text, which also tells Mokapi's failure from any other in a test run.
@@ -159,6 +185,7 @@ const NOTICE_HEADLINES: Record<Notice['kind'], string> = {
   timeout: 'Mokapi validation timed out.',
   'handler-timeout': 'No response from the MSW handler.',
   'worker-missing': 'MSW worker not found.',
+  'binary-message': 'Binary WebSocket message not validated.',
 };
 
 // A report that passed with a valid response has nothing to say beyond its badge. A skip names a missing worker or a

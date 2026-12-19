@@ -13,6 +13,7 @@ import {
   contextMenuRow,
   type ContextMenuRow,
   contractCheckboxTooltip,
+  directionBadge,
   DISABLED_HINT,
   DOCS_URL,
   formatBody,
@@ -50,6 +51,7 @@ import {
   type Entry,
   type LastResults,
   type MessageDetails,
+  type MessageEntryDirection,
   type Notice,
   type PanelAction,
   type PanelStates,
@@ -365,6 +367,11 @@ function MethodBadge({ method }: { method: string }) {
   return <CodeBadge status={methodColor(method)} data-testid="mokapi-method-badge">{method.toUpperCase()}</CodeBadge>;
 }
 
+function DirectionBadge({ direction }: { direction: MessageEntryDirection }) {
+  const { text, label, color } = directionBadge(direction);
+  return <CodeBadge status={color} aria-label={label} data-testid="mokapi-ws-badge">{text}</CodeBadge>;
+}
+
 function Message({ title, summary, details }: { title: string; summary: ReactNode; details?: MessageDetails }) {
   if (!details) return null;
   return (
@@ -379,6 +386,30 @@ function Message({ title, summary, details }: { title: string; summary: ReactNod
   );
 }
 
+// The tooltip of the link names what Mokapi matched: an operation, or the channel of a message.
+const matchTitle = (entry: Entry): string | undefined => {
+  if (!entry.operation) return undefined;
+  return entry.kind === 'message' ? `channel ${entry.operation.channel}` : `${entry.operation.method} ${entry.operation.path}`;
+};
+
+function EntryDetails({ entry }: { entry: Entry }) {
+  if (entry.kind === 'message') {
+    return entry.payload && (
+      <Details data-testid="mokapi-details">
+        <Summary>Message</Summary>
+        <Message title="Message" summary={<DirectionBadge direction={entry.direction} />} details={entry.payload} />
+      </Details>
+    );
+  }
+  return (entry.request || entry.response) && (
+    <Details data-testid="mokapi-details">
+      <Summary>Request / Response</Summary>
+      <Message title="Request" summary={<MethodBadge method={entry.method} />} details={entry.request} />
+      <Message title="Response" summary={<HttpStatusBadge statusCode={entry.statusCode} />} details={entry.response} />
+    </Details>
+  );
+}
+
 function EntryItem({ entry }: { entry: Entry }) {
   return (
     <EntryRow status={entry.status} data-testid="mokapi-entry" data-status={entry.status}>
@@ -386,14 +417,14 @@ function EntryItem({ entry }: { entry: Entry }) {
         <EntryIcon status={entry.status} />
         <EntryKind status={entry.status}>{KIND_LABELS[entry.status]}</EntryKind>
         <EntryUrl>
-          <MethodBadge method={entry.method} />
+          {entry.kind === 'message' ? <DirectionBadge direction={entry.direction} /> : <MethodBadge method={entry.method} />}
           {' '}
           {entry.operation && entry.operationUrl ? (
             <Link
               href={entry.operationUrl}
               target="_blank"
               rel="noreferrer"
-              title={`${entry.operation.method} ${entry.operation.path}`}
+              title={matchTitle(entry)}
               data-testid="mokapi-operation"
             >
               {entry.url}
@@ -401,7 +432,7 @@ function EntryItem({ entry }: { entry: Entry }) {
           ) : entry.url}
         </EntryUrl>
         <EntryMeta data-testid="mokapi-entry-meta">
-          <HttpStatusBadge statusCode={entry.statusCode} />
+          {entry.kind !== 'message' && <HttpStatusBadge statusCode={entry.statusCode} />}
           <EntryTime data-testid="mokapi-entry-time">{formatTime(entry.time)}</EntryTime>
         </EntryMeta>
       </EntryHeader>
@@ -413,13 +444,7 @@ function EntryItem({ entry }: { entry: Entry }) {
           ))}
         </Errors>
       )}
-      {(entry.request || entry.response) && (
-        <Details data-testid="mokapi-details">
-          <Summary>Request / Response</Summary>
-          <Message title="Request" summary={<MethodBadge method={entry.method} />} details={entry.request} />
-          <Message title="Response" summary={<HttpStatusBadge statusCode={entry.statusCode} />} details={entry.response} />
-        </Details>
-      )}
+      <EntryDetails entry={entry} />
     </EntryRow>
   );
 }

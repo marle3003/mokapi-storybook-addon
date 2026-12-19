@@ -14,6 +14,7 @@ const fixtureDirectory = fileURLToPath(new URL('./e2e/fixture/', import.meta.url
 const require = createRequire(import.meta.url);
 
 const VALIDATE_PATH = '/api/services/http/validate';
+const WEBSOCKET_VALIDATE_PATH = '/api/services/websocket/validate';
 const TOGGLE_NAME = 'Validate with Mokapi';
 const TEST_MODE_TEXTS = {
   error: 'Test mode: error. Contract errors make this story fail.',
@@ -25,7 +26,7 @@ const TOGGLE_TOOLTIPS = {
   off: 'Mokapi validation is off. Click to turn on.',
 };
 
-const mokapiConfig = (dashboardPort, filename) => `api:
+const mokapiConfig = (dashboardPort, filenames) => `api:
   port: ${dashboardPort}
 health:
   enabled: false
@@ -35,7 +36,7 @@ mcp:
 providers:
   file:
     filenames:
-      - ${filename}
+${filenames.map((filename) => `      - ${filename}`).join('\n')}
 `;
 
 // Retries assertion until it passes or the timeout is over, then throws its last error.
@@ -268,6 +269,8 @@ const testModeOffText = (page) => page.getByTestId('mokapi-test-mode');
 const partialText = (page) => page.getByTestId('mokapi-partial');
 const PARTIAL_TEXT = 'Partial responses: missing properties are not checked.';
 const INVALID_HEADLINE = '1 response does not match the contract.';
+const INVALID_MESSAGE_HEADLINE = '1 message does not match the contract.';
+const BINARY_NOTICE = 'Mokapi: binary WebSocket message not validated';
 const rerunButton = (page) => page.getByTestId('mokapi-rerun');
 const entryDetails = (entry) => entry.getByTestId('mokapi-details');
 const toggleDetails = (entry) => entryDetails(entry).locator('summary').click();
@@ -275,6 +278,9 @@ const toggleDetails = (entry) => entryDetails(entry).locator('summary').click();
 const entryBadge = (entry) => entry.getByTestId('mokapi-entry-meta').getByTestId('mokapi-status-badge');
 const responseBadge = (entry) => entryDetails(entry).getByTestId('mokapi-status-badge');
 // The method badge exists twice per entry too. The row's badge comes first in the DOM, the details follow it.
+const entryWebsocketBadge = (entry) => entry.getByTestId('mokapi-ws-badge').first();
+const chatInPreview = (page) => previewFrame(page).getByTestId('chat');
+const channelUrl = (dashboard) => `${dashboard}/dashboard/websocket/service/Chat%20API/channels/%2Frooms%2F%7Broom%7D`;
 const entryMethodBadge = (entry) => entry.getByTestId('mokapi-method-badge').first();
 const requestBadge = (entry) => entryDetails(entry).getByTestId('mokapi-method-badge');
 const fontFamilyOf = (locator) => locator.evaluate((element) => getComputedStyle(element).fontFamily);
@@ -456,7 +462,7 @@ async function runStoriesWithVitest(env, outputFile, storyNames) {
   const cli = join(dirname(require.resolve('vitest/package.json')), 'vitest.mjs');
   const pattern = storyNames.map((name) => name.replace(/(?<=.)([A-Z])/g, ' $1')).join('|');
   const child = spawn(process.execPath, [
-    cli, 'run', 'TestMode.stories', 'Profile.stories', '--reporter=json', `--outputFile=${outputFile}`, '--testNamePattern', pattern,
+    cli, 'run', 'TestMode.stories', 'Profile.stories', 'Chat.stories', '--reporter=json', `--outputFile=${outputFile}`, '--testNamePattern', pattern,
   ], { cwd: fixtureDirectory, env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
   let output = '';
   for (const stream of [child.stdout, child.stderr]) stream.on('data', (chunk) => { output += chunk; });
@@ -542,14 +548,17 @@ test('Storybook user validates the MSW responses of a story against the OpenAPI 
   let testFailed = false;
   const storybooks = [];
   try {
-    const [apiPort, dashboardPort, storybookPort, validatingStorybookPort, failingStorybookPort] = await unusedPorts(5);
+    const [apiPort, chatPort, dashboardPort, storybookPort, validatingStorybookPort, failingStorybookPort] = await unusedPorts(6);
     const dashboard = `http://localhost:${dashboardPort}`;
 
-    // Mokapi takes the HTTP port from the servers URL.
+    // Mokapi takes the HTTP port from the servers URL, the WebSocket port from the host of the AsyncAPI server.
     const contract = JSON.parse(await readFile(join(fixtureDirectory, 'openapi.json'), 'utf8'));
     contract.servers = [{ url: `http://localhost:${apiPort}` }];
     await writeFile(join(directory, 'openapi.json'), JSON.stringify(contract));
-    await writeFile(join(directory, 'mokapi.yaml'), mokapiConfig(dashboardPort, join(directory, 'openapi.json')));
+    const chatContract = JSON.parse(await readFile(join(fixtureDirectory, 'chat.asyncapi.json'), 'utf8'));
+    chatContract.servers.production.host = `localhost:${chatPort}`;
+    await writeFile(join(directory, 'chat.asyncapi.json'), JSON.stringify(chatContract));
+    await writeFile(join(directory, 'mokapi.yaml'), mokapiConfig(dashboardPort, ['openapi.json', 'chat.asyncapi.json'].map((name) => join(directory, name))));
 
     // Ready when the contract is loaded, which also fails early with a Mokapi without the endpoint.
     stopMokapi = await startMokapi(directory, async () => {
@@ -562,6 +571,12 @@ test('Storybook user validates the MSW responses of a story against the OpenAPI 
         signal: AbortSignal.timeout(1000),
       });
       assert.equal((await response.json()).valid, true);
+      const message = await fetch(`${dashboard}${WEBSOCKET_VALIDATE_PATH}`, {
+        method: 'POST',
+        body: JSON.stringify({ api: 'Chat API', url: '/rooms/room1', direction: 'send', data: '{"type":"welcome","text":"Hi"}' }),
+        signal: AbortSignal.timeout(1000),
+      });
+      assert.equal((await message.json()).valid, true);
     });
 
     browser = await chromium.launch();
@@ -589,7 +604,8 @@ test('Storybook user validates the MSW responses of a story against the OpenAPI 
     // MSW names the request in the same console message, with the line breaks of its own format.
     // A missing `Accept: msw/passthrough` marker shows up here, whatever onUnhandledRequest is set to.
     const isUnhandledValidationRequest = (line) =>
-      line.includes('[MSW]') && line.includes('intercepted a request without a matching request handler') && line.includes(VALIDATE_PATH);
+      line.includes('[MSW]') && line.includes('intercepted a request without a matching request handler')
+      && [VALIDATE_PATH, WEBSOCKET_VALIDATE_PATH].some((path) => line.includes(path));
     const scenario = (name, run, contextOptions = {}) => t.test(name, { timeout: 60000 }, async () => {
       const context = await browser.newContext({ viewport: { width: 1280, height: 1600 }, locale: 'en-US', ...contextOptions });
       await recordFinishedStories(context);
@@ -602,7 +618,7 @@ test('Storybook user validates the MSW responses of a story against the OpenAPI 
       page.on('pageerror', (error) => log(`[pageerror] ${error.message}`));
       page.on('framenavigated', (frame) => log(`[navigated] ${frame.name() || 'main'} ${frame.url()}`));
       page.on('request', (request) => {
-        if (request.url() === `${dashboard}${VALIDATE_PATH}`) log(`[validate] ${request.postData()}`);
+        if ([VALIDATE_PATH, WEBSOCKET_VALIDATE_PATH].some((path) => request.url() === `${dashboard}${path}`)) log(`[validate] ${request.postData()}`);
       });
       try {
         await run(page, context);
@@ -2112,8 +2128,98 @@ test('Storybook user validates the MSW responses of a story against the OpenAPI 
       await assertTooltip(reportBadge(page), TEST_MODE_TEXTS.warning);
     });
 
+    // WebSocket messages of a story's ws.link() handler and component, validated against the Chat API (AsyncAPI).
+    await scenario('a valid server message is listed with a WS down badge and a link to the channel, without a status badge', async (page) => {
+      await openValidated(page, 'chat--valid-server-message');
+      const valid = entries(page, 'valid');
+      await valid.waitFor();
+      assert.equal(await entryWebsocketBadge(valid).textContent(), 'WS \u2193');
+      assert.equal(await entryWebsocketBadge(valid).getAttribute('aria-label'), 'WebSocket message from server to client');
+      assert.equal(await entryMethodBadge(valid).count(), 0);
+      assert.equal(await entryBadge(valid).count(), 0);
+      assert.match(await entryTime(valid).textContent(), /^\d\d:\d\d:\d\d$/);
+      const link = operationLink(page, 'valid');
+      assert.equal(await link.textContent(), '/rooms/room1');
+      assert.equal(await link.getAttribute('title'), 'channel /rooms/{room}');
+      assert.equal(await link.getAttribute('href'), channelUrl(dashboard));
+      assert.equal(await link.getAttribute('target'), '_blank');
+      await toggleDetails(valid);
+      assert.equal(await entryDetails(valid).locator('summary').textContent(), 'Message');
+      await entryDetails(valid).getByText('"text": "Hi"').waitFor();
+      assert.equal(await entries(page).count(), 1);
+      // The component gets the message unchanged.
+      await showsText(chatInPreview(page), JSON.stringify({ type: 'welcome', text: 'Hi' }));
+      await showsText(reportBadge(page), 'PASS');
+    });
+
+    await scenario('an invalid server message shows the payload error and counts in the badges, the headline and the sidebar status', async (page) => {
+      await openWithClearedStatuses(page, 'profile--error-valid');
+      await page.locator('[id="chat"]').click();
+      await page.locator('[id="chat--invalid-server-message"]').click();
+      const invalid = entries(page, 'invalid');
+      await invalid.waitFor();
+      assert.equal(await entryWebsocketBadge(invalid).textContent(), 'WS \u2193');
+      assert.match(await invalid.textContent(), /message\.payload/);
+      assert.match(await invalid.textContent(), /required properties are missing: text/);
+      await eventually(async () => assert.equal(await badgeOf(page), '1'));
+      await showsText(reportBadge(page), 'WARN');
+      await showsText(reportHeadline(page), INVALID_MESSAGE_HEADLINE);
+      await assertSidebarStatus(page, 'chat--invalid-server-message', 'Warning');
+
+      // The context menu row and the row of the Run tests widget count the message like an invalid response.
+      await contractRowOf(page, 'chat--invalid-server-message', 'Mokapi: Warning (1 invalid response)');
+      await page.keyboard.press('Escape');
+      await expandTestingModule(page);
+      await widgetContractButton(page, 'Mokapi: Warning (1 invalid response)').waitFor({ timeout: 3000 });
+    });
+
+    await scenario('a valid and an invalid client message are listed with a WS up badge', async (page) => {
+      await openValidated(page, 'chat--valid-client-message');
+      const valid = entries(page, 'valid');
+      await valid.waitFor();
+      assert.equal(await entryWebsocketBadge(valid).textContent(), 'WS \u2191');
+      assert.equal(await entryWebsocketBadge(valid).getAttribute('aria-label'), 'WebSocket message from client to server');
+      assert.equal(await operationLink(page, 'valid').getAttribute('href'), channelUrl(dashboard));
+      await toggleDetails(valid);
+      await entryDetails(valid).getByText('"text": "Hi"').waitFor();
+
+      await openValidated(page, 'chat--invalid-client-message');
+      const invalid = entries(page, 'invalid');
+      await invalid.waitFor();
+      assert.equal(await entryWebsocketBadge(invalid).textContent(), 'WS \u2191');
+      assert.match(await invalid.textContent(), /message\.payload/);
+      assert.match(await invalid.textContent(), /invalid type, expected string but got number/);
+      await eventually(async () => assert.equal(await badgeOf(page), '1'));
+    });
+
+    await scenario('a message on a URL without a channel is not in contract, has no link and leaves the report skipped', async (page) => {
+      await openValidated(page, 'chat--not-in-contract');
+      const notInContract = entries(page, 'not-in-contract');
+      await notInContract.waitFor();
+      assert.match(await notInContract.textContent(), /WS \u2193/);
+      assert.match(await notInContract.textContent(), /no channel found for \/lobby/);
+      assert.equal(await operationLink(page, 'not-in-contract').count(), 0);
+      assert.equal(await badgeOf(page), '');
+      await showsText(reportBadge(page), 'SKIP');
+    });
+
+    await scenario('a binary frame gives one notice and no entry, a story with binary frames only is skipped', async (page) => {
+      await openValidated(page, 'chat--binary-frame');
+      await showsText(chatInPreview(page), 'binary frame of 3 bytes');
+      await notice(page, BINARY_NOTICE).waitFor();
+      await showsText(reportBadge(page), 'SKIP');
+      assert.equal(await notice(page, BINARY_NOTICE).count(), 1);
+      assert.equal(await entries(page).count(), 0);
+    });
+
+    await scenario('a story in test mode error fails with an invalid client message', async (page) => {
+      await openValidated(page, 'chat--error-invalid-client-message');
+      await assertStoryFails(page, INVALID_MESSAGE_HEADLINE);
+      await entries(page, 'invalid').waitFor();
+    });
+
     await t.test('Vitest fails stories with contract errors', { timeout: 180000 }, async () => {
-      const storyNames = ['ErrorInvalid', 'ErrorNeverAnswers', 'ErrorValid', 'WarningInvalid', 'OffInvalid', 'AfterEachOrder'];
+      const storyNames = ['ErrorInvalid', 'ErrorNeverAnswers', 'ErrorValid', 'WarningInvalid', 'OffInvalid', 'AfterEachOrder', 'ErrorInvalidClientMessage', 'ValidClientMessage', 'BinaryFrame'];
       const story = await runStoriesWithVitest(
         { MOKAPI_DASHBOARD: dashboard, MOKAPI_DEFAULT_VALIDATION: 'true' },
         join(directory, 'vitest.json'),
@@ -2122,6 +2228,10 @@ test('Storybook user validates the MSW responses of a story against the OpenAPI 
       const failures = (name) => story(name).failureMessages.join('\n');
       story('ErrorInvalid').expect('failed');
       assert.match(failures('ErrorInvalid'), /MokapiContractError: Mokapi contract validation failed: 1 response does not match the contract\./);
+      // A message counts like a response: an invalid one of the component fails the story, valid and binary ones pass.
+      story('ErrorInvalidClientMessage').expect('failed');
+      assert.match(failures('ErrorInvalidClientMessage'), /MokapiContractError: Mokapi contract validation failed: 1 message does not match the contract\./);
+      for (const name of ['ValidClientMessage', 'BinaryFrame']) story(name).expect('passed');
       // A response that never comes is skipped. Vitest's own timeout would say "Test timed out", so this also shows
       // that the addon's limit (4 s) fits into the default.
       for (const name of ['ErrorNeverAnswers', 'ErrorValid', 'WarningInvalid', 'OffInvalid', 'AfterEachOrder']) story(name).expect('passed');

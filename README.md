@@ -16,7 +16,7 @@ in the story when a mock drifts from the API.
 
 ![The Enum changed story of a shop order detail with the Mokapi panel open: the mock returns the status shipped, which is not in the contract's enum, so the panel shows a WARN result with Mokapi's error message](https://raw.githubusercontent.com/marle3003/mokapi-storybook-addon/main/docs/screenshot.png)
 
-The full documentation is on [mokapi.io](https://mokapi.io/docs/integrations/storybook).
+The full documentation is on [mokapi.io](https://mokapi.io/docs/integrations/storybook). The addon also validates the text messages of MSW WebSockets, see [WebSocket messages](https://mokapi.io/docs/integrations/storybook/usage#websocket-messages) (needs Mokapi 0.62.0).
 
 ## Requirements
 

@@ -1,5 +1,7 @@
 import { DEFAULT_TIMEOUT_MS, isDisabled } from './options.js';
 import {
+  channelUrl,
+  directionBadge,
   errorMessage,
   handlerTimeoutMessage,
   headline,
@@ -17,11 +19,30 @@ import {
   timeoutMessage,
   truncateBody,
 } from './report.js';
-import { initialPanelState, invalidCount, reducePanel, validCount, type Entry, type MessageDetails, type Notice, type PanelAction, type PanelState } from './results.js';
+import { initialPanelState, invalidCount, reducePanel, validCount, type Entry, type MessageDetails, type MessageEntryDirection, type Notice, type PanelAction, type PanelState } from './results.js';
 import type { MokapiStoryParameters, TestMode } from './types.js';
-import { classify, sendValidation, serializePair, unreadableMessage, type ValidationOutcome, type ValidationPayload } from './validation.js';
+import {
+  classify,
+  classifyMessage,
+  sendValidation,
+  serializeMessage,
+  serializePair,
+  unreadableMessage,
+  WEBSOCKET_VALIDATE_PATH,
+  type ChannelOperation,
+  type MessageDirection,
+  type Operation,
+  type ValidationError,
+  type ValidationOutcome,
+  type ValidationPayload,
+} from './validation.js';
+import { recordWebSockets, socketConnected, type SocketMessage } from './websocket.js';
 
 const WORKER_MISSING = 'MSW worker not found: `context.msw` is missing. Use `mswLoader` or set `context.msw` in your loader.';
+const BINARY_MESSAGE = 'Mokapi: binary WebSocket message not validated';
+
+// Mokapi names the direction from the server's view, like the AsyncAPI `action`.
+const SERVER_VIEW: Record<MessageEntryDirection, MessageDirection> = { 'client-to-server': 'receive', 'server-to-client': 'send' };
 
 interface StartedRequest {
   request: Request;
@@ -37,6 +58,8 @@ interface MswWorker {
   events: {
     on(event: 'request:start' | 'request:unhandled' | 'unhandledException', listener: (started: StartedRequest) => void): unknown;
     on(event: 'response:mocked' | 'response:bypass', listener: (mocked: MockedResponse) => void): unknown;
+    // Since MSW 2.13.0. MSW reports the URL of a WebSocket, not the socket.
+    on(event: 'connection', listener: (connection: { url: URL }) => void): unknown;
   };
 }
 
@@ -91,7 +114,7 @@ interface Render {
   state: PanelState;
   inFlight: Map<string, InFlight>;
   /** One entry per afterEach that waits for the quiet window (re-renders of a mount can wait at the same time). */
-  requestStartListeners: Set<() => void>;
+  activityListeners: Set<() => void>;
 }
 
 // The listener lives as long as the worker, the story changes with every render: each hook run
@@ -113,7 +136,7 @@ let capturedCount = 0;
 const observedWorkers = new WeakSet<object>();
 
 function newRender(renderId: number, storyId: string, { api, partial, validating, sending, mode, timeout }: Pick<Render, 'api' | 'partial' | 'validating' | 'sending' | 'mode' | 'timeout'>): Render {
-  return { renderId, storyId, api, partial, validating, sending, mode, timeout, state: initialPanelState, inFlight: new Map(), requestStartListeners: new Set() };
+  return { renderId, storyId, api, partial, validating, sending, mode, timeout, state: initialPanelState, inFlight: new Map(), activityListeners: new Set() };
 }
 
 const isWorker = (msw: unknown): msw is MswWorker =>
@@ -130,27 +153,31 @@ const describeRequest = ({ method, url }: Request): string => {
   return `${method} ${pathname}${search}`;
 };
 
-function trackInFlight(render: Render, { request, requestId }: StartedRequest): void {
+function trackInFlight(render: Render, key: string, label: string, mocked: boolean): InFlight {
   let finish = () => {};
   const done = new Promise<void>((resolve) => { finish = resolve; });
   const inFlight: InFlight = {
-    label: describeRequest(request),
-    mocked: false,
+    label,
+    mocked,
     done,
     finished: false,
     finish: () => {
       inFlight.finished = true;
-      render.inFlight.delete(requestId);
+      render.inFlight.delete(key);
       finish();
     },
   };
-  render.inFlight.set(requestId, inFlight);
+  render.inFlight.set(key, inFlight);
+  return inFlight;
 }
+
+// A request or a message: afterEach waits for the quiet window to pass without one.
+const signalActivity = (render: Render): void => render.activityListeners.forEach((listener) => listener());
 
 function onRequestStart(started: StartedRequest): void {
   startedIn.set(started.requestId, current);
-  if (current.sending) trackInFlight(current, started);
-  current.requestStartListeners.forEach((listener) => listener());
+  if (current.sending) trackInFlight(current, started.requestId, describeRequest(started.request), false);
+  signalActivity(current);
 }
 
 // MSW passes the request on or its handler threw: no response will be validated.
@@ -164,24 +191,29 @@ function onUnhandledException(started: StartedRequest): void {
   thrownRequests.add(started.requestId);
 }
 
+// What the panel needs to build an entry: the verdict of Mokapi and, when it matched one, the operation.
+interface EntryResult<O> {
+  status: Entry['status'];
+  errors: ValidationError[];
+  operation?: O;
+  message?: string;
+}
+
 // A Mokapi that cannot be reached is listed per request and, once, as notice. So is a Mokapi that ignored the
 // partial option: the entry is shown as Mokapi returned it.
-function toPanelActions(
-  outcome: ValidationOutcome,
+function toPanelActions<O>(
+  outcome: ValidationOutcome<O>,
   render: Pick<Render, 'storyId' | 'renderId'>,
-  request: Omit<Entry, 'status' | 'errors'>,
-  dashboardUrl: string,
+  entryOf: (result: EntryResult<O>) => Entry,
 ): PanelAction[] {
   const { storyId, renderId } = render;
   const noticeOf = (kind: Notice['kind'], message: string): PanelAction => ({ type: 'notice', storyId, renderId, notice: { kind, message } });
   if ('message' in outcome) {
     if (outcome.status !== 'unreachable') return [noticeOf(outcome.status, outcome.message)];
-    const entry: Entry = { ...request, status: 'unreachable', errors: [], message: outcome.message };
+    const entry = entryOf({ status: 'unreachable', errors: [], message: outcome.message });
     return [{ type: 'result', storyId, renderId, entry }, noticeOf('unreachable', outcome.message)];
   }
-  const operation = 'operation' in outcome ? outcome.operation : undefined;
-  const matched = operation && { operation, operationUrl: operationUrl(dashboardUrl, operation) };
-  const result: PanelAction = { type: 'result', storyId, renderId, entry: { ...request, status: outcome.status, errors: outcome.errors, ...matched } };
+  const result: PanelAction = { type: 'result', storyId, renderId, entry: entryOf(outcome) };
   return outcome.partialUnsupportedMessage === undefined ? [result] : [result, noticeOf('partial-unsupported', outcome.partialUnsupportedMessage)];
 }
 
@@ -202,11 +234,12 @@ function validate(mocked: MockedResponse, { emit, dashboardUrl }: HookOptions): 
   const time = Date.now();
   // The async function clones first, in this tick: the application gets the original pair and may read it any
   // moment. A throw (also from showing the result) becomes a notice and still settles the request.
-  void (async () => {
+  settleWhenShown(render, inFlight, emit, async () => {
     const payload = await serializePair(request.clone(), response.clone(), render.api, render.partial);
     const settle = (answer: unknown) => classify(dashboardUrl, answer, render.partial);
     const outcome = await sendValidation(dashboardUrl, payload).then(settle, settle);
-    toPanelActions(outcome, render, {
+    toPanelActions(outcome, render, ({ operation, ...result }: EntryResult<Operation>): Entry => ({
+      ...result,
       sequence,
       time,
       method: payload.request.method,
@@ -214,12 +247,43 @@ function validate(mocked: MockedResponse, { emit, dashboardUrl }: HookOptions): 
       statusCode: payload.response.statusCode,
       request: detailsOf(payload.request),
       response: detailsOf(payload.response),
-    }, dashboardUrl).forEach((action) => announce(render, emit, action));
-  })()
+      ...(operation && { operation, operationUrl: operationUrl(dashboardUrl, operation) }),
+    })).forEach((action) => announce(render, emit, action));
+  });
+}
+
+// Nothing may leave the listener, not even a failing emit of the notice, and the request is settled in any case.
+function settleWhenShown(render: Render, inFlight: InFlight | undefined, emit: HookOptions['emit'], work: () => Promise<void>): void {
+  void work()
     .catch((error: unknown) => announce(render, emit, { type: 'notice', storyId: render.storyId, renderId: render.renderId, notice: { kind: 'config-error', message: unreadableMessage(error) } }))
-    // Nothing may leave the listener, not even a failing emit of the notice.
     .catch(() => {})
     .finally(() => inFlight?.finish());
+}
+
+// A text frame of a WebSocket that MSW mocks. The panel lists it like a response; afterEach waits for its validation.
+function validateMessage({ render, url, direction, data }: SocketMessage<Render>, { emit, dashboardUrl }: HookOptions): void {
+  if (typeof data !== 'string') {
+    return announce(render, emit, { type: 'notice', storyId: render.storyId, renderId: render.renderId, notice: { kind: 'binary-message', message: BINARY_MESSAGE } });
+  }
+  const sequence = ++capturedCount;
+  const time = Date.now();
+  const payload = serializeMessage(url, SERVER_VIEW[direction], data, render.api);
+  const inFlight = trackInFlight(render, `ws:${sequence}`, `${directionBadge(direction).text} ${payload.url}`, true);
+  signalActivity(render);
+  settleWhenShown(render, inFlight, emit, async () => {
+    const settle = (answer: unknown) => classifyMessage(dashboardUrl, answer);
+    const outcome = await sendValidation(dashboardUrl, payload, WEBSOCKET_VALIDATE_PATH).then(settle, settle);
+    toPanelActions(outcome, render, ({ operation, ...result }: EntryResult<ChannelOperation>): Entry => ({
+      ...result,
+      kind: 'message',
+      direction,
+      sequence,
+      time,
+      url: payload.url,
+      payload: { headers: {}, ...truncateBody(data) },
+      ...(operation && { operation, operationUrl: channelUrl(dashboardUrl, operation) }),
+    })).forEach((action) => announce(render, emit, action));
+  });
 }
 
 function observe(worker: MswWorker, options: HookOptions): void {
@@ -230,6 +294,7 @@ function observe(worker: MswWorker, options: HookOptions): void {
   worker.events.on('response:bypass', dropRequest);
   worker.events.on('request:unhandled', dropRequest);
   worker.events.on('unhandledException', onUnhandledException);
+  worker.events.on('connection', ({ url }) => socketConnected(url));
 }
 
 // Runs before every story render and never throws: it runs for every story of the project.
@@ -264,6 +329,7 @@ export function validationHook(context: HookContext, options: HookOptions): void
   if (validating && globalInvalid) emit({ type: 'notice', storyId: render.storyId, renderId: render.renderId, notice: { kind: 'config-error', message: INVALID_TEST_GLOBAL_MESSAGE } });
   if (validating && resolvedPartial.invalid) emit({ type: 'notice', storyId: render.storyId, renderId: render.renderId, notice: { kind: 'config-error', message: INVALID_PARTIAL_PARAMETER_MESSAGE } });
   if (validating && resolvedTimeout.invalid) emit({ type: 'notice', storyId: render.storyId, renderId: render.renderId, notice: { kind: 'config-error', message: INVALID_TIMEOUT_PARAMETER_MESSAGE } });
+  if (render.sending) recordWebSockets(() => (current.sending ? current : undefined), (message) => validateMessage(message, options));
   if (worker !== undefined) return observe(worker, options);
   if (validating) emit({ type: 'notice', storyId: render.storyId, renderId: render.renderId, notice: { kind: 'worker-missing', message: WORKER_MISSING } });
 }
@@ -284,11 +350,11 @@ function untilQuiet(render: Render, abortSignal: AbortSignal): Promise<Outcome> 
     function end(outcome: Outcome): void {
       clearTimeout(quiet);
       clearTimeout(cap);
-      render.requestStartListeners.delete(restart);
+      render.activityListeners.delete(restart);
       abortSignal.removeEventListener('abort', abort);
       resolve(outcome);
     }
-    render.requestStartListeners.add(restart);
+    render.activityListeners.add(restart);
     abortSignal.addEventListener('abort', abort);
     if (abortSignal.aborted) abort();
     else restart();

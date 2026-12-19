@@ -13,9 +13,11 @@ import { MokapiContractError, testHook, validationHook } from '../dist/listener.
 import {
   BODY_LIMIT,
   CONTRACT_ERROR_PREFIX,
+  channelUrl,
   contextMenuRow,
   contractCheckboxTooltip,
   DISABLED_HINT,
+  directionBadge,
   DOCS_URL,
   errorMessage,
   formatBody,
@@ -49,7 +51,8 @@ import {
   truncateBody,
   widgetRow,
 } from '../dist/report.js';
-import { classify, sendValidation, serializePair, unreadableMessage } from '../dist/validation.js';
+import { recordWebSockets, socketConnected } from '../dist/websocket.js';
+import { classify, classifyMessage, sendValidation, serializeMessage, serializePair, unreadableMessage, WEBSOCKET_VALIDATE_PATH } from '../dist/validation.js';
 
 test('options default to the local Mokapi dashboard and validation off', () => {
   assert.deepEqual(resolveOptions(), { dashboardUrl: 'http://localhost:8080', defaultValidation: false, defaultTest: 'warning', defaultPartial: false, defaultTimeout: 4000 });
@@ -296,6 +299,7 @@ function fakeWorker() {
     bypassed: (request, requestId = 'id') => play('response:bypass', { request, response: new Response(), requestId }),
     unhandled: (request, requestId = 'id') => play('request:unhandled', { request, requestId }),
     threw: (request, requestId = 'id') => play('unhandledException', { error: new Error('handler failed'), request, requestId }),
+    connection: (url) => play('connection', { url: new URL(url), protocols: [] }),
   };
 }
 
@@ -330,11 +334,11 @@ test('hook registers its listeners once per worker across repeated runs', () => 
   const panel = recorder();
   for (let i = 0; i < 3; i++) validationHook(storyContext(worker), hookOptions(panel));
   assert.deepEqual(worker.registrations.map(({ event }) => event), [
-    'request:start', 'response:mocked', 'response:bypass', 'request:unhandled', 'unhandledException',
+    'request:start', 'response:mocked', 'response:bypass', 'request:unhandled', 'unhandledException', 'connection',
   ]);
   const otherWorker = fakeWorker();
   validationHook(storyContext(otherWorker), hookOptions(panel));
-  assert.equal(otherWorker.registrations.length, 5);
+  assert.equal(otherWorker.registrations.length, 6);
 });
 
 test('hook announces every render with the story and a new render id', () => {
@@ -3236,4 +3240,658 @@ test('the help texts and the docs URL are the documented ones', () => {
   assert.equal(HELP_ICON_LABEL, 'Mokapi addon documentation');
   assert.equal(DASHBOARD_LINK_LABEL, 'Open Mokapi dashboard');
   assert.deepEqual(DISABLED_HINT, { before: 'Validation is disabled for this story with ', code: 'parameters.mokapi.disable', after: '.' });
+});
+
+// The WebSocket messages: Mokapi 0.62.0 answers POST /api/services/websocket/validate (see
+// mokapi/api/handler_websocket_validate.go).
+const channelOperation = { api: 'Chat API', channel: '/rooms/{room}', operation: 'receiveSay', message: 'say' };
+const messageAnswers = {
+  valid: { valid: true, operation: channelOperation, errors: [] },
+  invalid: {
+    valid: false,
+    operation: channelOperation,
+    errors: [{ location: 'message.payload', schema: '#/required', message: 'required properties are missing: text' }],
+  },
+  notInContract: { valid: false, errors: [{ location: 'operation', message: 'no channel found for /lobby' }] },
+  unknownApi: { message: "api 'Unknown API' not found" },
+};
+
+test('message serialization sends the path with query without origin, the direction, the text and the API', () => {
+  assert.deepEqual(serializeMessage('wss://chat.example.com/rooms/room1?token=1', 'send', '{"type":"welcome"}', 'Chat API'), {
+    api: 'Chat API',
+    url: '/rooms/room1?token=1',
+    direction: 'send',
+    data: '{"type":"welcome"}',
+  });
+});
+
+test('message serialization omits the API when unset and keeps an empty frame', () => {
+  assert.deepEqual(serializeMessage('ws://localhost:6006/rooms/room1', 'receive', ''), { url: '/rooms/room1', direction: 'receive', data: '' });
+});
+
+const classifyMessageAnswer = (body, status = 200) => classifyMessage(dashboardUrl, Response.json(body, { status }));
+
+test('message classification tells valid from invalid and keeps the channel operation of both', async () => {
+  assert.deepEqual(await classifyMessageAnswer(messageAnswers.valid), { status: 'valid', errors: [], operation: channelOperation });
+  assert.deepEqual(await classifyMessageAnswer(messageAnswers.invalid), {
+    status: 'invalid', errors: messageAnswers.invalid.errors, operation: channelOperation,
+  });
+});
+
+test('message classification reports a URL or direction outside the contract as not in contract without an operation', async () => {
+  assert.deepEqual(await classifyMessageAnswer(messageAnswers.notInContract), { status: 'not-in-contract', errors: messageAnswers.notInContract.errors });
+});
+
+test('message classification reports a failed request as Mokapi not reachable', async () => {
+  const outcome = await classifyMessage(dashboardUrl, new TypeError('Failed to fetch'));
+  assert.equal(outcome.status, 'unreachable');
+  assert.match(outcome.message, /Mokapi is not reachable at http:\/\/localhost:8080\./);
+});
+
+test('message classification reports a Mokapi without the WebSocket endpoint and asks for 0.62.0', async () => {
+  for (const response of [
+    new Response('404 page not found', { status: 404 }),
+    new Response('Method Not Allowed', { status: 405 }),
+    new Response('<html></html>', { status: 200 }),
+  ]) {
+    assert.deepEqual(await classifyMessage(dashboardUrl, response), {
+      status: 'endpoint-missing',
+      message: 'Mokapi at http://localhost:8080 does not support /api/services/websocket/validate. Update Mokapi to 0.62.0.',
+    });
+  }
+});
+
+test('message classification reports an unknown API as configuration error with Mokapi\'s message', async () => {
+  assert.deepEqual(await classifyMessageAnswer(messageAnswers.unknownApi, 404), { status: 'config-error', message: "api 'Unknown API' not found" });
+  assert.deepEqual(await classifyMessageAnswer({ message: 'direction is required' }, 400), {
+    status: 'config-error', message: 'Mokapi answered HTTP 400: direction is required',
+  });
+});
+
+test('sending a message validation posts to the WebSocket endpoint as a CORS simple request that MSW passes through', async (t) => {
+  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json(messageAnswers.valid));
+  const payload = serializeMessage('ws://localhost:6006/rooms/room1', 'send', 'hi');
+  await sendValidation(dashboardUrl, payload, WEBSOCKET_VALIDATE_PATH);
+  const [url, init] = fetch.mock.calls[0].arguments;
+  assert.equal(url, 'http://localhost:8080/api/services/websocket/validate');
+  assert.equal(init.method, 'POST');
+  assert.deepEqual(init.headers, { 'Content-Type': 'text/plain;charset=UTF-8', Accept: 'msw/passthrough' });
+  assert.deepEqual(JSON.parse(init.body), payload);
+});
+
+const messageEntry = (overrides = {}) => ({
+  kind: 'message',
+  direction: 'client-to-server',
+  sequence: 1,
+  time: 0,
+  url: '/rooms/room1',
+  status: 'invalid',
+  errors: [{ location: 'message.payload', schema: '#/required', message: 'required properties are missing: text' }],
+  operation: channelOperation,
+  operationUrl: 'http://localhost:8080/dashboard/websocket/service/Chat%20API/channels/%2Frooms%2F%7Broom%7D',
+  payload: { headers: {}, body: '{"type":"say"}', truncated: false },
+  ...overrides,
+});
+const validMessage = () => messageEntry({ status: 'valid', errors: [] });
+const messageLine = 'WS \u2191 /rooms/room1 -> channel /rooms/{room}, message say (http://localhost:8080/dashboard/websocket/service/Chat%20API/channels/%2Frooms%2F%7Broom%7D)';
+
+test('the channel page is in the dashboard under the WebSocket service with the encoded API and channel address', () => {
+  assert.equal(
+    channelUrl(dashboardUrl, { api: 'Chat API', channel: '/rooms/{room}' }),
+    'http://localhost:8080/dashboard/websocket/service/Chat%20API/channels/%2Frooms%2F%7Broom%7D',
+  );
+});
+
+test('the direction badge shows WS with an arrow up for the client and down for the server, with an accessible name', () => {
+  assert.deepEqual(directionBadge('client-to-server'), { text: 'WS \u2191', label: 'WebSocket message from client to server', color: 'positive' });
+  assert.deepEqual(directionBadge('server-to-client'), { text: 'WS \u2193', label: 'WebSocket message from server to client', color: 'secondary' });
+});
+
+test('headline names the invalid messages like the invalid responses', () => {
+  assert.equal(headline(stateOf([validMessage(), messageEntry()])), '1 message does not match the contract.');
+  assert.equal(headline(stateOf([messageEntry(), messageEntry({ sequence: 2, direction: 'server-to-client' })])), '2 messages do not match the contract.');
+});
+
+test('headline names only the kinds that have invalid entries and keeps the HTTP-only texts', () => {
+  const second = { sequence: 2 };
+  assert.equal(headline(stateOf([invalidEntry(), messageEntry({ sequence: 3 })])), '1 response and 1 message do not match the contract.');
+  assert.equal(headline(stateOf([invalidEntry(), invalidEntry(second), messageEntry({ sequence: 3 })])), '2 responses and 1 message do not match the contract.');
+  assert.equal(headline(stateOf([invalidEntry(), messageEntry({ sequence: 3 }), messageEntry({ sequence: 4 })])), '1 response and 2 messages do not match the contract.');
+  assert.equal(headline(stateOf([invalidEntry(), validMessage()])), '1 response does not match the contract.');
+  assert.equal(headline(stateOf([validEntry(), messageEntry()])), '1 message does not match the contract.');
+});
+
+test('headline of valid messages next to a failing notice is the notice', () => {
+  assert.equal(headline(stateOf([validMessage()], [panelNotice('unreachable', 'not reachable')])), 'not reachable');
+  assert.equal(headline(stateOf([validMessage()], [panelNotice('binary-message')])), '');
+});
+
+test('error message lists an invalid message by direction, URL, channel, message and errors', () => {
+  assert.equal(errorMessage(stateOf([messageEntry()])), [
+    `${FAILED}1 message does not match the contract.`,
+    '',
+    messageLine,
+    '  message.payload: required properties are missing: text',
+  ].join('\n'));
+});
+
+test('error message of responses and messages lists them in capture order', () => {
+  assert.equal(errorMessage(stateOf([invalidEntry(), messageEntry({ sequence: 2, direction: 'server-to-client' })])), [
+    `${FAILED}1 response and 1 message do not match the contract.`,
+    '',
+    requestLine(1),
+    "  response.body: missing required property 'name'",
+    messageLine.replace('\u2191', '\u2193'),
+    '  message.payload: required properties are missing: text',
+  ].join('\n'));
+});
+
+test('a message without a matched operation is listed by direction and URL only', () => {
+  const entry = messageEntry({ operation: undefined, operationUrl: undefined });
+  assert.equal(errorMessage(stateOf([entry])).split('\n')[2], 'WS \u2191 /rooms/room1');
+});
+
+test('invalid and valid counts include the messages', () => {
+  const state = stateOf([invalidEntry(), messageEntry({ sequence: 2 }), validMessage(), validEntry(), notInContractEntry()]);
+  assert.equal(invalidCount(state), 2);
+  assert.equal(validCount(state), 2);
+});
+
+test('a report of invalid messages is a warning or failure like invalid responses', () => {
+  const state = stateOf([validMessage(), messageEntry({ sequence: 2 })]);
+  assert.equal(reportStatus(state, 'error'), 'failed');
+  assert.equal(reportStatus(state, 'warning'), 'warning');
+  assert.equal(reportStatus(stateOf([validMessage(), messageEntry({ status: 'not-in-contract', errors: [] })]), 'error'), 'passed');
+});
+
+test('badge, headline and sidebar status of a report with messages are the ones of responses', () => {
+  const failed = { status: 'failed', headline: '1 message does not match the contract.', invalid: 1, valid: 1 };
+  assert.deepEqual(reportBadge('error', failed), { label: 'FAIL', status: 'negative' });
+  assert.equal(reportHeadline(failed, stateOf([messageEntry()])), '1 message does not match the contract.');
+  assert.equal(sidebarStatus('chat--invalid', failed).description, '1 message does not match the contract.');
+  assert.deepEqual(sidebarStatus('chat--invalid', failed).data, { invalid: 1 });
+  assert.equal(sidebarStatus('chat--valid', passedReport(2)).value, 'status-value:success');
+  assert.equal(PASSED_TEXT, 'All responses match the contract.');
+});
+
+test('a binary message notice is no failure and its story stays skipped without a valid entry', () => {
+  const notices = [panelNotice('binary-message', 'Mokapi: binary WebSocket message not validated')];
+  assert.equal(isFailingNotice('binary-message'), false);
+  assert.equal(reportStatus(stateOf([], notices), 'error'), 'passed');
+  assert.equal(reportHeadline(passedReport(0), stateOf([], notices)), SKIP_HEADLINE);
+});
+
+// MSW replaces globalThis.WebSocket with its own class; a stand-in for it. Every test uses its own URLs, because
+// sockets that were never reported stay pending in the module.
+class FakeWebSocket extends EventTarget {
+  constructor(url) {
+    super();
+    this.url = new URL(url).href;
+    this.sent = [];
+  }
+
+  send(data) {
+    this.sent.push(data);
+  }
+
+  receive(data) {
+    this.dispatchEvent(new MessageEvent('message', { data }));
+  }
+}
+
+function installFakeWebSocket(t, fake = FakeWebSocket) {
+  const original = globalThis.WebSocket;
+  globalThis.WebSocket = fake;
+  t.after(() => { globalThis.WebSocket = original; });
+}
+
+function recordedSockets(t, render = 'render 1') {
+  installFakeWebSocket(t);
+  const messages = [];
+  let current = render;
+  recordWebSockets(() => current, (message) => messages.push(message));
+  return { messages, renderIs: (next) => { current = next; } };
+}
+
+test('a socket that MSW reported records what the component sends and what it receives, in order', (t) => {
+  const { messages } = recordedSockets(t);
+  const socket = new WebSocket('ws://localhost:6006/ws-test/a');
+  socketConnected(new URL('ws://localhost:6006/ws-test/a'));
+  socket.send('hello');
+  socket.receive('welcome');
+  assert.deepEqual(messages, [
+    { render: 'render 1', url: 'ws://localhost:6006/ws-test/a', direction: 'client-to-server', data: 'hello' },
+    { render: 'render 1', url: 'ws://localhost:6006/ws-test/a', direction: 'server-to-client', data: 'welcome' },
+  ]);
+});
+
+test('a socket still delivers its messages and sends its frames', (t) => {
+  recordedSockets(t);
+  const socket = new WebSocket('ws://localhost:6006/ws-test/b');
+  socketConnected('ws://localhost:6006/ws-test/b');
+  const received = [];
+  socket.addEventListener('message', ({ data }) => received.push(data));
+  socket.send('hello');
+  socket.receive('welcome');
+  assert.deepEqual(socket.sent, ['hello']);
+  assert.deepEqual(received, ['welcome']);
+  assert.ok(socket instanceof FakeWebSocket);
+});
+
+test('binary frames are recorded as they are, the caller decides', (t) => {
+  const { messages } = recordedSockets(t);
+  const socket = new WebSocket('ws://localhost:6006/ws-test/c');
+  socketConnected('ws://localhost:6006/ws-test/c');
+  const frame = new Uint8Array([1, 2]);
+  socket.send(frame);
+  assert.deepEqual(messages.map(({ data }) => data), [frame]);
+});
+
+test('a socket that MSW did not report is not recorded', (t) => {
+  const { messages } = recordedSockets(t);
+  const socket = new WebSocket('ws://localhost:6006/ws-test/d');
+  socketConnected('ws://localhost:6006/ws-test/other');
+  socket.send('hello');
+  socket.receive('welcome');
+  assert.deepEqual(messages, []);
+  assert.deepEqual(socket.sent, ['hello']);
+});
+
+test('two sockets on one URL are matched to the connections in the order they were created', (t) => {
+  const { messages } = recordedSockets(t);
+  const first = new WebSocket('ws://localhost:6006/ws-test/e');
+  const second = new WebSocket('ws://localhost:6006/ws-test/e');
+  socketConnected('ws://localhost:6006/ws-test/e');
+  second.send('second');
+  first.send('first');
+  assert.deepEqual(messages.map(({ data }) => data), ['first']);
+  socketConnected('ws://localhost:6006/ws-test/e');
+  second.send('second again');
+  assert.deepEqual(messages.map(({ data }) => data), ['first', 'second again']);
+});
+
+test('a socket belongs to the render that created it, also when another render is current later', (t) => {
+  const { messages, renderIs } = recordedSockets(t, 'render 1');
+  const socket = new WebSocket('ws://localhost:6006/ws-test/f');
+  socketConnected('ws://localhost:6006/ws-test/f');
+  renderIs('render 2');
+  socket.send('hello');
+  assert.deepEqual(messages.map(({ render }) => render), ['render 1']);
+});
+
+test('a socket created while no render records is never recorded', (t) => {
+  const { messages, renderIs } = recordedSockets(t);
+  renderIs(undefined);
+  const socket = new WebSocket('ws://localhost:6006/ws-test/g');
+  renderIs('render 1');
+  socketConnected('ws://localhost:6006/ws-test/g');
+  socket.send('hello');
+  socket.receive('welcome');
+  assert.deepEqual(messages, []);
+});
+
+test('recording twice wraps the WebSocket once and the latest callback gets the messages', (t) => {
+  installFakeWebSocket(t);
+  const first = [];
+  const second = [];
+  recordWebSockets(() => 'render', (message) => first.push(message));
+  const wrapper = globalThis.WebSocket;
+  recordWebSockets(() => 'render', (message) => second.push(message));
+  assert.equal(globalThis.WebSocket, wrapper);
+  const socket = new WebSocket('ws://localhost:6006/ws-test/h');
+  socketConnected('ws://localhost:6006/ws-test/h');
+  socket.send('hello');
+  assert.equal(first.length, 0);
+  assert.equal(second.length, 1);
+  assert.equal(socket.sent.length, 1, 'sent once, not once per wrapper');
+});
+
+test('a WebSocket that something else replaced (MSW restarted) is wrapped again', (t) => {
+  installFakeWebSocket(t);
+  recordWebSockets(() => 'render', () => {});
+  const wrapper = globalThis.WebSocket;
+  class Replacement extends FakeWebSocket {}
+  globalThis.WebSocket = Replacement;
+  const messages = [];
+  recordWebSockets(() => 'render', (message) => messages.push(message));
+  assert.notEqual(globalThis.WebSocket, wrapper);
+  assert.notEqual(globalThis.WebSocket, Replacement);
+  const socket = new WebSocket('ws://localhost:6006/ws-test/i');
+  socketConnected('ws://localhost:6006/ws-test/i');
+  socket.send('hello');
+  assert.equal(messages.length, 1);
+  assert.ok(socket instanceof Replacement);
+});
+
+test('a callback that throws does not break the component\'s socket', (t) => {
+  installFakeWebSocket(t);
+  recordWebSockets(() => 'render', () => { throw new Error('addon failed'); });
+  const socket = new WebSocket('ws://localhost:6006/ws-test/j');
+  socketConnected('ws://localhost:6006/ws-test/j');
+  const received = [];
+  socket.addEventListener('message', ({ data }) => received.push(data));
+  socket.send('hello');
+  socket.receive('welcome');
+  assert.deepEqual([socket.sent, received], [['hello'], ['welcome']]);
+});
+
+test('recording without a WebSocket in the environment does nothing', (t) => {
+  const original = globalThis.WebSocket;
+  t.after(() => { globalThis.WebSocket = original; });
+  delete globalThis.WebSocket;
+  recordWebSockets(() => 'render', () => {});
+  assert.equal(globalThis.WebSocket, undefined);
+});
+
+// A story whose component talks to a WebSocket that MSW's ws.link() handler mocks.
+const chatUrl = (room) => `ws://localhost:6006/rooms/${room}?token=1`;
+const chatChannelUrl = 'http://localhost:8080/dashboard/websocket/service/Chat%20API/channels/%2Frooms%2F%7Broom%7D';
+const chatStory = { mokapi: { api: 'Chat API' } };
+
+// Opens a socket like the component does and lets MSW report the connection.
+function openSocket(t, worker, room) {
+  const socket = new WebSocket(chatUrl(room));
+  worker.connection(chatUrl(room));
+  return socket;
+}
+
+const messageResults = (panel) => panel.actions.filter(({ type }) => type === 'result');
+
+test('a client message of a socket that MSW reported is sent to the WebSocket endpoint with the API of the story', async (t) => {
+  installFakeWebSocket(t);
+  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json(messageAnswers.valid));
+  const panel = recorder();
+  const worker = fakeWorker();
+  validationHook(storyContext(worker, { mokapi: chatStory.mokapi }), hookOptions(panel));
+  const { renderId } = panel.actions[0];
+  const socket = openSocket(t, worker, 'room1');
+  const result = panel.next();
+  socket.send('{"type":"say","text":"Hi"}');
+  const action = await result;
+  const [url, init] = fetch.mock.calls[0].arguments;
+  assert.equal(url, 'http://localhost:8080/api/services/websocket/validate');
+  assert.deepEqual(JSON.parse(init.body), { api: 'Chat API', url: '/rooms/room1?token=1', direction: 'receive', data: '{"type":"say","text":"Hi"}' });
+  assert.equal(action.type, 'result');
+  assert.equal(action.renderId, renderId);
+  assert.deepEqual({ ...action.entry, sequence: undefined, time: undefined }, {
+    sequence: undefined,
+    time: undefined,
+    kind: 'message',
+    direction: 'client-to-server',
+    url: '/rooms/room1?token=1',
+    status: 'valid',
+    errors: [],
+    operation: channelOperation,
+    operationUrl: chatChannelUrl,
+    payload: { headers: {}, body: '{"type":"say","text":"Hi"}', truncated: false },
+  });
+  assert.equal(typeof action.entry.sequence, 'number');
+  assert.equal(typeof action.entry.time, 'number');
+});
+
+test('a server message is sent with the direction send and shown as an invalid message with its errors', async (t) => {
+  installFakeWebSocket(t);
+  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json(messageAnswers.invalid));
+  const panel = recorder();
+  const worker = fakeWorker();
+  validationHook(storyContext(worker), hookOptions(panel));
+  const socket = openSocket(t, worker, 'room2');
+  const result = panel.next();
+  socket.receive('{"type":"welcome"}');
+  const { entry } = await result;
+  const payload = JSON.parse(fetch.mock.calls[0].arguments[1].body);
+  assert.deepEqual([payload.direction, payload.api], ['send', undefined]);
+  assert.deepEqual([entry.kind, entry.direction, entry.status, entry.errors], ['message', 'server-to-client', 'invalid', messageAnswers.invalid.errors]);
+});
+
+test('a message outside the contract is not in contract and has no channel link', async (t) => {
+  installFakeWebSocket(t);
+  t.mock.method(globalThis, 'fetch', async () => Response.json(messageAnswers.notInContract));
+  const panel = recorder();
+  const worker = fakeWorker();
+  validationHook(storyContext(worker), hookOptions(panel));
+  const socket = openSocket(t, worker, 'room3');
+  const result = panel.next();
+  socket.send('hi');
+  const { entry } = await result;
+  assert.deepEqual([entry.status, entry.operation, entry.operationUrl], ['not-in-contract', undefined, undefined]);
+});
+
+test('a message that Mokapi cannot be asked about is an entry that says Mokapi is not reachable, with one notice', async (t) => {
+  installFakeWebSocket(t);
+  t.mock.method(globalThis, 'fetch', async () => { throw new TypeError('Failed to fetch'); });
+  const panel = recorder();
+  const worker = fakeWorker();
+  validationHook(storyContext(worker), hookOptions(panel));
+  const socket = openSocket(t, worker, 'room4');
+  socket.send('hi');
+  await settled();
+  const [entryAction, noticeAction] = panel.actions.slice(1);
+  assert.deepEqual([entryAction.entry.kind, entryAction.entry.status, noticeAction.notice.kind], ['message', 'unreachable', 'unreachable']);
+});
+
+test('a Mokapi without the WebSocket endpoint gives the notice with the minimum version 0.62.0', async (t) => {
+  installFakeWebSocket(t);
+  t.mock.method(globalThis, 'fetch', async () => new Response('404 page not found', { status: 404 }));
+  const panel = recorder();
+  const worker = fakeWorker();
+  validationHook(storyContext(worker), hookOptions(panel));
+  openSocket(t, worker, 'room5').send('hi');
+  await settled();
+  assert.deepEqual(panel.actions.slice(1).map(({ notice }) => notice), [{
+    kind: 'endpoint-missing',
+    message: 'Mokapi at http://localhost:8080 does not support /api/services/websocket/validate. Update Mokapi to 0.62.0.',
+  }]);
+});
+
+test('an unknown API of the story gives a configuration notice with Mokapi\'s message', async (t) => {
+  installFakeWebSocket(t);
+  t.mock.method(globalThis, 'fetch', async () => Response.json(messageAnswers.unknownApi, { status: 404 }));
+  const panel = recorder();
+  const worker = fakeWorker();
+  validationHook(storyContext(worker, { mokapi: { api: 'Unknown API' } }), hookOptions(panel));
+  openSocket(t, worker, 'room6').send('hi');
+  await settled();
+  assert.deepEqual(panel.actions.slice(1).map(({ notice }) => notice), [{ kind: 'config-error', message: "api 'Unknown API' not found" }]);
+});
+
+test('a socket that MSW did not report sends nothing to Mokapi', async (t) => {
+  installFakeWebSocket(t);
+  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json(messageAnswers.valid));
+  const panel = recorder();
+  const worker = fakeWorker();
+  validationHook(storyContext(worker), hookOptions(panel));
+  const socket = new WebSocket(chatUrl('room7'));
+  socket.send('hi');
+  socket.receive('hello');
+  await settled();
+  assert.equal(fetch.mock.callCount(), 0);
+  assert.equal(panel.actions.length, 1);
+});
+
+test('a socket belongs to the render that created it', async (t) => {
+  installFakeWebSocket(t);
+  t.mock.method(globalThis, 'fetch', async () => Response.json(messageAnswers.valid));
+  const panel = recorder();
+  const worker = fakeWorker();
+  validationHook(storyContext(worker), hookOptions(panel));
+  const firstRender = panel.actions[0].renderId;
+  const socket = openSocket(t, worker, 'room8');
+  validationHook(storyContext(worker), hookOptions(panel));
+  const secondRender = panel.actions.at(-1).renderId;
+  assert.notEqual(firstRender, secondRender);
+  socket.send('hi');
+  await settled();
+  assert.deepEqual(messageResults(panel).map(({ renderId }) => renderId), [firstRender]);
+});
+
+test('nothing is recorded while validation is off, for a disabled story and without a worker', async (t) => {
+  installFakeWebSocket(t);
+  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json(messageAnswers.valid));
+  const worker = fakeWorker();
+  const contexts = [storyContext(worker, { validation: 'off' }), storyContext(worker, { mokapi: { disable: true } }), storyContext(undefined)];
+  for (const [index, context] of contexts.entries()) {
+    validationHook(context, hookOptions(recorder()));
+    openSocket(t, worker, `off${index}`).send('hi');
+  }
+  await settled();
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
+test('a binary frame is not sent to Mokapi, has no entry and gives one notice per render', async (t) => {
+  installFakeWebSocket(t);
+  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json(messageAnswers.valid));
+  const panel = recorder();
+  const worker = fakeWorker();
+  validationHook(storyContext(worker), hookOptions(panel));
+  const socket = openSocket(t, worker, 'binary');
+  socket.send(new ArrayBuffer(2));
+  socket.send(new Uint8Array([1, 2]));
+  socket.receive(new Blob(['x']));
+  await settled();
+  assert.equal(fetch.mock.callCount(), 0);
+  assert.deepEqual(panel.actions.slice(1).map(({ type, notice }) => [type, notice?.kind]), [['notice', 'binary-message'], ['notice', 'binary-message'], ['notice', 'binary-message']]);
+  const state = panel.actions.reduce(reducePanel, initialPanelState);
+  assert.deepEqual(state.notices, [{ kind: 'binary-message', message: 'Mokapi: binary WebSocket message not validated' }]);
+  assert.deepEqual(state.entries, []);
+});
+
+test('a story with only binary frames passes without a valid response, i.e. it is skipped', async (t) => {
+  installFakeWebSocket(t);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.method(globalThis, 'fetch', async () => Response.json(messageAnswers.valid));
+  const panel = recorder();
+  const worker = fakeWorker();
+  const context = testContext(worker, failingMode);
+  validationHook(context, hookOptions(panel));
+  openSocket(t, worker, 'binary-only').send(new Uint8Array([1]));
+  const finished = testHook(context, hookOptions(panel));
+  t.mock.timers.tick(100);
+  await finished;
+  const report = panel.actions.at(-1);
+  assert.deepEqual([report.type, report.status, report.invalid, report.valid], ['report', 'passed', 0, 0]);
+  assert.equal(isSkippedReport(report), true);
+  assert.deepEqual(reportBadge('error', report), { label: 'SKIP', status: 'mediumdark' });
+});
+
+test('afterEach waits for a message validation and reports an invalid one by its headline', async (t) => {
+  installFakeWebSocket(t);
+  t.mock.method(globalThis, 'fetch', async () => Response.json(messageAnswers.invalid));
+  const panel = recorder();
+  const worker = fakeWorker();
+  const context = testContext(worker);
+  validationHook(context, hookOptions(panel));
+  const socket = openSocket(t, worker, 'report');
+  socket.send('{"type":"say"}');
+  await testHook(context, hookOptions(panel));
+  assert.equal(context.reports[0].status, 'warning');
+  assert.deepEqual(context.reports[0].result.entries.map(({ kind, status }) => [kind, status]), [['message', 'invalid']]);
+  assert.deepEqual(panel.actions.at(-1), {
+    type: 'report', renderId: panel.actions[0].renderId, storyId: 'profile--valid', status: 'warning', headline: '1 message does not match the contract.', invalid: 1, valid: 0,
+  });
+});
+
+test('an invalid client message fails the story in error mode under Vitest with a MokapiContractError', async (t) => {
+  underVitest(t);
+  installFakeWebSocket(t);
+  t.mock.method(globalThis, 'fetch', async () => Response.json(messageAnswers.invalid));
+  const worker = fakeWorker();
+  const context = testContext(worker, failingMode);
+  validationHook(context, hookOptions(recorder()));
+  openSocket(t, worker, 'vitest').send('{"type":"say"}');
+  await assert.rejects(testHook(context, hookOptions(recorder())), (error) => {
+    assert.ok(error instanceof MokapiContractError);
+    assert.match(error.message, /^Mokapi contract validation failed: 1 message does not match the contract\.\n\nWS \u2191 \/rooms\/vitest\?token=1 -> channel \/rooms\/\{room\}, message say/);
+    return true;
+  });
+  assert.equal(context.reports[0].status, 'failed');
+});
+
+test('a message within the quiet window extends it, like a request', async (t) => {
+  installFakeWebSocket(t);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.method(globalThis, 'fetch', async () => Response.json(messageAnswers.invalid));
+  const worker = fakeWorker();
+  const context = testContext(worker);
+  validationHook(context, hookOptions(recorder()));
+  const socket = openSocket(t, worker, 'quiet');
+  let done = false;
+  const finished = testHook(context, hookOptions(recorder())).then(() => { done = true; });
+  await tick(t, 90);
+  socket.receive('{"type":"welcome"}');
+  await tick(t, 90);
+  assert.equal(done, false, 'the message restarted the window');
+  await tick(t, 10);
+  await finished;
+  assert.deepEqual(context.reports[0].result.entries.map(({ kind, direction }) => [kind, direction]), [['message', 'server-to-client']]);
+});
+
+test('a binary frame does not extend the quiet window', async (t) => {
+  installFakeWebSocket(t);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const worker = fakeWorker();
+  const context = testContext(worker);
+  validationHook(context, hookOptions(recorder()));
+  const socket = openSocket(t, worker, 'quiet-binary');
+  let done = false;
+  const finished = testHook(context, hookOptions(recorder())).then(() => { done = true; });
+  await tick(t, 90);
+  socket.receive(new Blob(['x']));
+  await tick(t, 10);
+  await finished;
+  assert.equal(done, true);
+});
+
+test('a message validation that Mokapi does not answer is in flight until the limit and gives a timeout notice that names the WebSocket', async (t) => {
+  underVitest(t);
+  installFakeWebSocket(t);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  holdMokapi(t);
+  const panel = recorder();
+  const worker = fakeWorker();
+  const context = testContext(worker, failingMode);
+  validationHook(context, hookOptions(panel));
+  openSocket(t, worker, 'timeout').send('{"type":"say"}');
+  const finished = testHook(context, hookOptions(panel));
+  t.mock.timers.tick(4000);
+  await assert.rejects(finished, {
+    message: 'Mokapi contract validation failed: Mokapi validation did not finish within 4 s (WS \u2191 /rooms/timeout?token=1). Increase parameters.mokapi.timeout or defaultTimeout.',
+  });
+  assert.deepEqual(panel.actions.slice(1).map(({ type, notice }) => notice?.kind ?? type), ['timeout', 'report']);
+});
+
+test('a message after the report appears in the panel but does not change the report', async (t) => {
+  installFakeWebSocket(t);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.method(globalThis, 'fetch', async () => Response.json(messageAnswers.invalid));
+  const panel = recorder();
+  const worker = fakeWorker();
+  const context = testContext(worker);
+  validationHook(context, hookOptions(panel));
+  const socket = openSocket(t, worker, 'late');
+  const finished = testHook(context, hookOptions(panel));
+  t.mock.timers.tick(100);
+  await finished;
+  assert.equal(context.reports[0].status, 'passed');
+  socket.receive('{"type":"welcome"}');
+  await settled();
+  assert.deepEqual(panel.actions.slice(-1).map(({ type }) => type), ['result']);
+  assert.equal(context.reports.length, 1);
+  assert.deepEqual(context.reports[0].result.entries, []);
+  const state = panel.actions.reduce(reducePanel, initialPanelState);
+  assert.deepEqual([state.report.status, state.entries.length], ['passed', 1]);
+});
+
+test('responses and messages share one numbering, so the panel can list them in capture order', async (t) => {
+  installFakeWebSocket(t);
+  t.mock.method(globalThis, 'fetch', async (url) => Response.json(String(url).endsWith('/websocket/validate') ? messageAnswers.valid : answers.valid));
+  const panel = recorder();
+  const worker = fakeWorker();
+  validationHook(storyContext(worker), hookOptions(panel));
+  worker.started(getProfile());
+  worker.mocked(getProfile(), jsonResponse());
+  openSocket(t, worker, 'order').send('hi');
+  await settled();
+  const sequences = messageResults(panel).map(({ entry }) => entry.sequence).sort();
+  assert.deepEqual(sequences.map((sequence) => sequence - sequences[0]), [0, 1]);
 });
