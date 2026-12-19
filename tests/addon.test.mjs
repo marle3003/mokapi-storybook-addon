@@ -1084,8 +1084,8 @@ test('report headline keeps the full text of a test run result without notices',
   assert.equal(reportHeadline(panel.report, panel), 'Mokapi is not reachable at http://localhost:8080. Check the dashboardUrl option.');
 });
 
-test('report headline says that no response was checked for a passed report without a valid response', () => {
-  assert.equal(SKIP_HEADLINE, 'No response was checked against the contract.');
+test('report headline says that nothing was checked for a passed report without a valid entry', () => {
+  assert.equal(SKIP_HEADLINE, 'Nothing was checked against the contract.');
   assert.equal(reportHeadline(passedReport(0), stateOf([])), SKIP_HEADLINE);
   assert.equal(reportHeadline(passedReport(0), stateOf([notInContractEntry()])), SKIP_HEADLINE);
 });
@@ -1157,7 +1157,7 @@ test('sidebar status is a success for a passed report with a valid response', ()
     data: { invalid: 0 },
     sidebarContextMenu: false,
   });
-  assert.equal(PASSED_TEXT, 'All responses match the contract.');
+  assert.equal(PASSED_TEXT, 'Everything matches the contract.');
 });
 
 test('sidebar status is none for a skipped report, a passed report without a valid response and without a report', () => {
@@ -1222,16 +1222,16 @@ test('context menu row is an error row for a story with an error status and a wa
   });
 });
 
-test('context menu row carries the number of invalid responses and names it in the label', () => {
+test('context menu row carries the number of invalid and names it in the label', () => {
   assert.deepEqual(rowOf(mokapiStatus('status-value:error', 1)), {
-    value: 'status-value:error', label: 'Mokapi: Error (1 invalid response)', tooltip: 'headline', invalid: 1, target: 'a--one',
+    value: 'status-value:error', label: 'Mokapi: Error (1 invalid)', tooltip: 'headline', invalid: 1, target: 'a--one',
   });
-  assert.equal(rowOf(mokapiStatus('status-value:error', 3)).label, 'Mokapi: Error (3 invalid responses)');
-  assert.equal(rowOf(mokapiStatus('status-value:warning', 2)).label, 'Mokapi: Warning (2 invalid responses)');
+  assert.equal(rowOf(mokapiStatus('status-value:error', 3)).label, 'Mokapi: Error (3 invalid)');
+  assert.equal(rowOf(mokapiStatus('status-value:warning', 2)).label, 'Mokapi: Warning (2 invalid)');
   assert.equal(rowOf(mokapiStatus('status-value:error', 2)).invalid, 2);
 });
 
-test('context menu row counts no invalid responses when the status data holds no count, as the store is shared', () => {
+test('context menu row counts no invalid when the status data holds no count, as the store is shared', () => {
   assert.equal(rowOf(mokapiStatus('status-value:error')).invalid, 0);
   assert.equal(rowOf(mokapiStatus('status-value:error')).label, 'Mokapi: Error');
   for (const invalid of ['x', -1, 1.5, NaN, null, undefined]) {
@@ -1263,7 +1263,7 @@ test('context menu row of a component shows the worst status of its stories', ()
   assert.equal(rowFor('status-value:success', 'status-value:pending').label, 'Mokapi: Passed');
 });
 
-test('context menu row of a component sums the invalid responses of its error and warning stories', () => {
+test('context menu row of a component sums the invalid of its error and warning stories', () => {
   const leaves = ['a--one', 'a--two', 'a--three', 'a--four'];
   const statuses = statusesOf(
     mokapiStatus('status-value:error', 1, 'a--one'),
@@ -1272,9 +1272,9 @@ test('context menu row of a component sums the invalid responses of its error an
   );
   const row = contextMenuRow(component, leaves, statuses);
   assert.equal(row.invalid, 3);
-  assert.equal(row.label, 'Mokapi: Error (3 invalid responses)');
+  assert.equal(row.label, 'Mokapi: Error (3 invalid)');
   const warnings = contextMenuRow(component, leaves, statusesOf(mokapiStatus('status-value:warning', 1, 'a--one'), mokapiStatus('status-value:success', undefined, 'a--two')));
-  assert.equal(warnings.label, 'Mokapi: Warning (1 invalid response)');
+  assert.equal(warnings.label, 'Mokapi: Warning (1 invalid)');
 });
 
 test('context menu row of a component has a fixed tooltip, not the headline of one story', () => {
@@ -1298,7 +1298,7 @@ test('context menu row of a component opens the first error story, else the firs
 test('context menu row of a component ignores stories without a status', () => {
   const row = contextMenuRow(component, ['a--none', 'a--two'], statusesOf(mokapiStatus('status-value:warning', 1, 'a--two')));
   assert.equal(row.target, 'a--two');
-  assert.equal(row.label, 'Mokapi: Warning (1 invalid response)');
+  assert.equal(row.label, 'Mokapi: Warning (1 invalid)');
 });
 
 test('widget row is gray without a result for no stories and for an empty status map', () => {
@@ -1307,14 +1307,14 @@ test('widget row is gray without a result for no stories and for an empty status
   assert.equal('target' in widgetRow(['a--one'], {}), false);
 });
 
-test('widget row shows the worst status over all stories and sums their invalid responses', () => {
+test('widget row shows the worst status over all stories and sums their invalid', () => {
   const ids = ['a--one', 'b--two', 'c--three'];
   const rowFor = (...statuses) => widgetRow(ids, statusesOf(...statuses));
   assert.equal(rowFor(mokapiStatus('status-value:success', 0, 'a--one'), mokapiStatus('status-value:warning', 1, 'b--two')).value, 'status-value:warning');
   const error = rowFor(mokapiStatus('status-value:error', 1, 'a--one'), mokapiStatus('status-value:warning', 2, 'b--two'), mokapiStatus('status-value:success', 5, 'c--three'));
   assert.equal(error.value, 'status-value:error');
   assert.equal(error.invalid, 3);
-  assert.equal(error.label, 'Mokapi: Error (3 invalid responses)');
+  assert.equal(error.label, 'Mokapi: Error (3 invalid)');
 });
 
 test('widget row has fixed tooltips, also for a single failing story', () => {
@@ -1338,7 +1338,7 @@ test('widget row ignores stories without a status and statuses of other types', 
   const other = { ...mokapiStatus('status-value:error', 4, 'a--one'), typeId: 'storybook/component-test' };
   const row = widgetRow(['a--none', 'a--one', 'a--two'], statusesOf(other, mokapiStatus('status-value:warning', 1, 'a--two')));
   assert.equal(row.target, 'a--two');
-  assert.equal(row.label, 'Mokapi: Warning (1 invalid response)');
+  assert.equal(row.label, 'Mokapi: Warning (1 invalid)');
   assert.equal(row.invalid, 1);
 });
 
@@ -3411,7 +3411,7 @@ test('badge, headline and sidebar status of a report with messages are the ones 
   assert.equal(sidebarStatus('chat--invalid', failed).description, '1 message does not match the contract.');
   assert.deepEqual(sidebarStatus('chat--invalid', failed).data, { invalid: 1 });
   assert.equal(sidebarStatus('chat--valid', passedReport(2)).value, 'status-value:success');
-  assert.equal(PASSED_TEXT, 'All responses match the contract.');
+  assert.equal(PASSED_TEXT, 'Everything matches the contract.');
 });
 
 test('a binary message notice is no failure and its story stays skipped without a valid entry', () => {

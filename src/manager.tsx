@@ -192,7 +192,7 @@ const StatusDot = styled.span<{ status: ContextMenuRow['value'] }>(({ theme, sta
 }));
 
 // The button of the Contract row, in the context menu and in the Run tests widget, laid out like the status buttons of
-// addon-vitest: the number of invalid responses and the status dot, a tooltip. Without a story to open (no result) the
+// addon-vitest: the number of invalid responses and messages and the status dot, a tooltip. Without a story to open (no result) the
 // button is disabled, as Interactions is.
 function ContractButton({ value, label, tooltip, invalid, target, onOpen }: ContextMenuRow & { onOpen: (storyId: string) => void }) {
   return (
@@ -572,7 +572,7 @@ function Panel() {
       {state.notices.map((notice) => (
         <NoticeRow key={`${notice.kind}-${notice.message}`} kind={notice.kind} role="alert">{notice.message}</NoticeRow>
       ))}
-      {!state.entries.length && !state.fromTestRun && <EmptyText>No responses validated since this story was mounted.</EmptyText>}
+      {!state.entries.length && !state.fromTestRun && <EmptyText>Nothing validated since this story was mounted.</EmptyText>}
       <EntryList role="list">
         {state.entries.map((entry) => <EntryItem key={entry.sequence} entry={entry} />)}
       </EntryList>

@@ -197,7 +197,7 @@ const entries = (page, status) =>
   page.locator(`[data-testid="mokapi-entry"]${status ? `[data-status="${status}"]` : ''}`);
 const notice = (page, text) => page.getByRole('alert').filter({ hasText: text });
 
-// The badge is part of the tab title; without invalid responses the title is just "Mokapi".
+// The badge is part of the tab title; without invalid responses and messages the title is just "Mokapi".
 const badgeOf = async (page) => (await mokapiTab(page).textContent()).replace('Mokapi', '').trim();
 
 // Records the requests the preview sends to Mokapi's validate endpoint.
@@ -287,7 +287,7 @@ const fontFamilyOf = (locator) => locator.evaluate((element) => getComputedStyle
 const colorOf = (locator) => locator.evaluate((element) => getComputedStyle(element).color);
 const backgroundColorOf = (locator) => locator.evaluate((element) => getComputedStyle(element).backgroundColor);
 const entryTime = (entry) => entry.getByTestId('mokapi-entry-time');
-const EMPTY_LIST_TEXT = 'No responses validated since this story was mounted.';
+const EMPTY_LIST_TEXT = 'Nothing validated since this story was mounted.';
 const DISABLED_HINT_TEXT = 'Validation is disabled for this story with parameters.mokapi.disable.';
 const DOCS_URL = 'https://mokapi.io/docs/integrations/storybook';
 const HELP_LINK_TEXT = 'Learn more about the Mokapi addon';
@@ -309,7 +309,7 @@ async function assertOnlyDisabledHint(page) {
   assert.equal(await hintText(page).locator('code').textContent(), 'parameters.mokapi.disable');
   assert.equal(await rerunButton(page).count(), 0);
   assert.equal(await reportBadge(page).count(), 0);
-  assert.equal(await page.getByText('No responses validated').count(), 0);
+  assert.equal(await page.getByText('Nothing validated').count(), 0);
   assert.equal(await dashboardLink(page).count(), 0);
 }
 
@@ -386,7 +386,7 @@ const contractRowOf = async (page, id, name) => {
 };
 
 const NO_RESULT_TOOLTIP = 'Validate with Mokapi or run tests to see results';
-const PASSED_TOOLTIP = 'All responses match the contract.';
+const PASSED_TOOLTIP = 'Everything matches the contract.';
 
 const boxOf = async (locator) => {
   const box = await locator.boundingBox();
@@ -1071,7 +1071,7 @@ test('Storybook user validates the MSW responses of a story against the OpenAPI 
 
     // Not in the contract, no request and no worker: nothing was checked, and Storybook still reports the story as passed.
     await scenario('the badge shows SKIP with its headline when no response was checked against the contract', async (page) => {
-      const noResponse = 'No response was checked against the contract.';
+      const noResponse = 'Nothing was checked against the contract.';
       const noWorker = 'MSW worker not found.';
       const noWorkerNotice = 'MSW worker not found: `context.msw` is missing. Use `mswLoader` or set `context.msw` in your loader.';
       for (const [id, mode, headline] of [['profile--not-in-contract', 'warning', noResponse], ['profile--error-no-request', 'error', noResponse], ['profile--error-no-worker', 'error', noWorker]]) {
@@ -1324,7 +1324,7 @@ test('Storybook user validates the MSW responses of a story against the OpenAPI 
 
       // The context menu of a sidebar row lists its statuses; it exists in Storybook's dev server only.
       // Scoped to the menu, because the Contract row of the Run tests widget has a button with the same name.
-      await (await contractRowOf(page, 'profile--error-invalid', 'Mokapi: Error (1 invalid response)')).click();
+      await (await contractRowOf(page, 'profile--error-invalid', 'Mokapi: Error (1 invalid)')).click();
       await page.getByRole('tab', { name: /^Mokapi/, selected: true }).waitFor();
       await showsText(reportHeadline(page), '1 response does not match the contract.');
     });
@@ -1345,17 +1345,17 @@ test('Storybook user validates the MSW responses of a story against the OpenAPI 
       assert.equal(await menu.getByLabel(/^Test status for Mokapi/).count(), 0);
 
       // The Mokapi section of the test provider `mokapi/test-provider` is one row "Contract" with no
-      // heading. Its button shows the number of invalid responses before the status dot, is named after the status
+      // heading. Its button shows the number of invalid responses and messages before the status dot, is named after the status
       // and the number, and has the headline as tooltip.
       await testProviderRegion.getByText('Contract', { exact: true }).waitFor({ timeout: 3000 });
       assert.equal(await menu.getByText('Mokapi contract validation').count(), 0);
-      const button = testProviderRegion.getByRole('button', { name: 'Mokapi: Error (1 invalid response)', exact: true });
+      const button = testProviderRegion.getByRole('button', { name: 'Mokapi: Error (1 invalid)', exact: true });
       await button.waitFor({ timeout: 3000 });
       await showsText(button, '1');
       await assertTooltip(button, '1 response does not match the contract.');
     });
 
-    await scenario('the context menu row of a story shows the number of invalid responses after a browser reload', async (page) => {
+    await scenario('the context menu row of a story shows the invalid count after a browser reload', async (page) => {
       await openStory(page, validatingStorybook.url, { id: 'profile--error-invalid' });
       await assertSidebarStatus(page, 'profile--error-invalid', 'Error');
 
@@ -1368,7 +1368,7 @@ test('Storybook user validates the MSW responses of a story against the OpenAPI 
       await sidebarRow(page, 'profile--error-invalid').getByRole('button', { name: 'Open context menu' }).click();
       const menu = page.locator('.sb-list', { hasText: 'Copy story name' });
       await menu.waitFor();
-      const button = menu.locator('> div').last().getByRole('button', { name: 'Mokapi: Error (1 invalid response)', exact: true });
+      const button = menu.locator('> div').last().getByRole('button', { name: 'Mokapi: Error (1 invalid)', exact: true });
       await button.waitFor({ timeout: 3000 });
       await showsText(button, '1');
     });
@@ -1442,8 +1442,8 @@ test('Storybook user validates the MSW responses of a story against the OpenAPI 
       await page.getByRole('tab', { name: /^Controls/ }).click();
       assert.equal(await page.getByRole('tab', { name: /^Mokapi/, selected: true }).count(), 0);
 
-      // One invalid response of the error story and one of the warning story.
-      const button = await contractRowOf(page, 'profile', 'Mokapi: Error (2 invalid responses)');
+      // One invalid response or message of the error story and one of the warning story.
+      const button = await contractRowOf(page, 'profile', 'Mokapi: Error (2 invalid)');
       await button.waitFor({ timeout: 3000 });
       await showsText(button, '2');
       await assertTooltip(button, 'Contract validation failed');
@@ -1566,7 +1566,7 @@ test('Storybook user validates the MSW responses of a story against the OpenAPI 
       await openWithClearedStatuses(page, 'profile--error-invalid');
       await assertSidebarStatus(page, 'profile--error-invalid', 'Error');
       await expandTestingModule(page);
-      await widgetContractButton(page, 'Mokapi: Error (1 invalid response)').waitFor({ timeout: 3000 });
+      await widgetContractButton(page, 'Mokapi: Error (1 invalid)').waitFor({ timeout: 3000 });
       await assertContractRowLaidOutLikeCoverageRow(page);
     });
 
@@ -1610,11 +1610,11 @@ test('Storybook user validates the MSW responses of a story against the OpenAPI 
       assert.equal(await page.getByRole('tab', { name: /^Mokapi/, selected: true }).count(), 0);
     };
 
-    await scenario('the Contract row of the Run tests widget is red with the summed invalid responses and opens the first error story', async (page) => {
+    await scenario('the Contract row of the Run tests widget is red with the summed invalid count and opens the first error story', async (page) => {
       await openWithErrorAndWarning(page);
       await expandTestingModule(page);
-      // One invalid response of the error story and one of the warning story.
-      const button = widgetContractButton(page, 'Mokapi: Error (2 invalid responses)');
+      // One invalid response or message of the error story and one of the warning story.
+      const button = widgetContractButton(page, 'Mokapi: Error (2 invalid)');
       await button.waitFor({ timeout: 3000 });
       await showsText(button, '2');
       await assertTooltip(button, 'Contract validation failed');
@@ -1626,7 +1626,7 @@ test('Storybook user validates the MSW responses of a story against the OpenAPI 
     await scenario('Clear all statuses turns the red Contract row of the Run tests widget gray', async (page) => {
       await openWithErrorAndWarning(page);
       await expandTestingModule(page);
-      await widgetContractButton(page, 'Mokapi: Error (2 invalid responses)').waitFor({ timeout: 3000 });
+      await widgetContractButton(page, 'Mokapi: Error (2 invalid)').waitFor({ timeout: 3000 });
 
       await clearAllStatusesButton(page).click();
       const button = widgetContractButton(page, 'Mokapi: No result');
@@ -2084,7 +2084,7 @@ test('Storybook user validates the MSW responses of a story against the OpenAPI 
 
       await assertStoryFails(page, INVALID_HEADLINE);
       assert.equal(await entries(page, 'invalid').count(), 1);
-      assert.equal(await page.getByText(/No responses validated/).count(), 0);
+      assert.equal(await page.getByText(/Nothing validated/).count(), 0);
     });
 
     await scenario('on a Docs page a story with test error shows no error in its frame', async (page) => {
@@ -2167,10 +2167,10 @@ test('Storybook user validates the MSW responses of a story against the OpenAPI 
       await assertSidebarStatus(page, 'chat--invalid-server-message', 'Warning');
 
       // The context menu row and the row of the Run tests widget count the message like an invalid response.
-      await contractRowOf(page, 'chat--invalid-server-message', 'Mokapi: Warning (1 invalid response)');
+      await contractRowOf(page, 'chat--invalid-server-message', 'Mokapi: Warning (1 invalid)');
       await page.keyboard.press('Escape');
       await expandTestingModule(page);
-      await widgetContractButton(page, 'Mokapi: Warning (1 invalid response)').waitFor({ timeout: 3000 });
+      await widgetContractButton(page, 'Mokapi: Warning (1 invalid)').waitFor({ timeout: 3000 });
     });
 
     await scenario('a valid and an invalid client message are listed with a WS up badge', async (page) => {

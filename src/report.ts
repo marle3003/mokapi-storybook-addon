@@ -174,7 +174,7 @@ const isPositiveCount = (value: unknown): value is number => Number.isInteger(va
  */
 export const isSkippedReport = (report: Report): boolean => report.status === 'passed' && !isPositiveCount(report.valid);
 
-export const SKIP_HEADLINE = 'No response was checked against the contract.';
+export const SKIP_HEADLINE = 'Nothing was checked against the contract.';
 
 // The toolbar shows these when the notice row below it carries the full message with its hint.
 const NOTICE_HEADLINES: Record<Notice['kind'], string> = {
@@ -304,7 +304,7 @@ export function formatBody(text: string): string {
 
 export const STATUS_TYPE_ID = 'mokapi/validation';
 
-export const PASSED_TEXT = 'All responses match the contract.';
+export const PASSED_TEXT = 'Everything matches the contract.';
 
 const SIDEBAR_VALUES: Record<ReportStatus, Status['value']> = {
   passed: 'status-value:success',
@@ -335,7 +335,7 @@ export interface ContextMenuRow {
   /** The accessible name of the row's button. */
   label: string;
   tooltip: string;
-  /** The number of invalid responses behind an error or warning; 0 shows no number. */
+  /** The number of invalid responses and messages behind an error or warning; 0 shows no number. */
   invalid: number;
   /** The story the button opens; without one the button is disabled. */
   target?: string;
@@ -356,17 +356,17 @@ const CONTEXT_MENU_TEXTS: Record<RowValue, { label: string; tooltip: string }> =
   'status-value:unknown': { label: 'Mokapi: No result', tooltip: 'Validate with Mokapi or run tests to see results' },
 };
 
-// `data` is untyped and the store is shared, so anything but a count of invalid responses is no count.
+// `data` is untyped and the store is shared, so anything but a count of invalid responses and messages is no count.
 function invalidCountOf({ data }: Status): number {
   const invalid = data?.invalid;
   return isPositiveCount(invalid) ? invalid : 0;
 }
 
 const invalidLabel = (label: string, invalid: number): string =>
-  invalid > 0 ? `${label} (${invalid} invalid ${invalid === 1 ? 'response' : 'responses'})` : label;
+  invalid > 0 ? `${label} (${invalid} invalid)` : label;
 
 // The Contract row over some stories: the worst Mokapi status wins, the number is the sum of the failing stories'
-// invalid responses and the button opens the first story (in the order of `storyIds`) of the winning status.
+// invalid responses and messages, and the button opens the first story (in the order of `storyIds`) of the winning status.
 // A single story shows its own headline as tooltip, when the caller asks for it.
 function contractRow(
   storyIds: readonly string[],
