@@ -123,6 +123,9 @@ npx mokapi ./openapi.json
 npx storybook dev
 ```
 
+If you start Mokapi with `--api-cors-origins`, list Storybook's origin there, e.g.
+`--api-cors-origins http://localhost:6006`. Otherwise Mokapi rejects the addon's requests with 403.
+
 Open a story, click the **Validate with Mokapi** icon button in the toolbar to
 switch validation on and open the **Mokapi** panel.
 
